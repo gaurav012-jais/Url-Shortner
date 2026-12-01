@@ -5,15 +5,20 @@ import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { Click } from '../analytics/entities/click.entity';
 import { SystemSetting } from '../admin/entities/system-setting.entity';
+import { resolveDbSslConfig } from './db-ssl.util';
 
 export const getDatabaseConfig = (
   configService: ConfigService,
 ): TypeOrmModuleOptions => {
   const isProduction = configService.get<string>('NODE_ENV') === 'production';
   const databaseUrl = configService.get<string>('DATABASE_URL') || configService.get<string>('DB_URL');
-  const dbSsl = configService.get<string>('DB_SSL');
-  const isCloudDb = databaseUrl && (databaseUrl.includes('supabase.co') || databaseUrl.includes('neon.tech') || databaseUrl.includes('pooler'));
-  const useSsl = dbSsl === 'true' || isCloudDb || (isProduction && dbSsl !== 'false');
+  const sslConfig = resolveDbSslConfig({
+    isProduction,
+    databaseUrl,
+    dbSsl: configService.get<string>('DB_SSL'),
+    dbSslRejectUnauthorized: configService.get<string>('DB_SSL_REJECT_UNAUTHORIZED'),
+    dbSslCa: configService.get<string>('DB_SSL_CA'),
+  });
 
   const baseConfig: TypeOrmModuleOptions = {
     type: 'postgres',
@@ -31,7 +36,7 @@ export const getDatabaseConfig = (
       idleTimeoutMillis: parseInt(configService.get<string>('DB_IDLE_TIMEOUT', '30000'), 10),
       connectionTimeoutMillis: parseInt(configService.get<string>('DB_CONN_TIMEOUT', '5000'), 10),
     },
-    ssl: useSsl ? { rejectUnauthorized: false } : false,
+    ssl: sslConfig,
   };
 
   // Support single DATABASE_URL connection string (standard on Railway, Render, Supabase, Neon)

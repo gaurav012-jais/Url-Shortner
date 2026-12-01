@@ -9,7 +9,6 @@ import {
   UseInterceptors,
   UploadedFile,
   BadRequestException,
-  Req,
   Res,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -23,7 +22,6 @@ import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentUser } from './decorators/get-user.decorator';
-import { User } from '../users/entities/user.entity';
 
 @Controller('api/auth')
 export class AuthController {
@@ -31,30 +29,6 @@ export class AuthController {
     private readonly authService: AuthService,
     private readonly configService: ConfigService,
   ) {}
-
-  private setAuthCookies(res: Response, accessToken: string, refreshToken?: string) {
-    const isProd = this.configService.get<string>('NODE_ENV') === 'production';
-    const cookieOptions = {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
-      path: '/',
-    };
-
-    if (accessToken) {
-      res.cookie('access_token', accessToken, {
-        ...cookieOptions,
-        maxAge: 15 * 60 * 1000,
-      });
-    }
-
-    if (refreshToken) {
-      res.cookie('refresh_token', refreshToken, {
-        ...cookieOptions,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
-    }
-  }
 
   private clearAuthCookies(res: Response) {
     const isProd = this.configService.get<string>('NODE_ENV') === 'production';
@@ -68,41 +42,35 @@ export class AuthController {
     res.clearCookie('refresh_token', cookieOptions);
   }
 
+  // Issue cryptographically signed guest session IDs so guest links cannot be hijacked by IDOR
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Post('guest-session')
+  @HttpCode(HttpStatus.OK)
+  issueGuestSession() {
+    return this.authService.issueGuestSession();
+  }
+
   // Rate limit on register: 5 attempts per 60s
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @Post('register')
   @HttpCode(HttpStatus.CREATED)
-  async register(
-    @Body() registerDto: RegisterDto,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const result = await this.authService.register(registerDto);
-    this.setAuthCookies(res, result.accessToken, result.refreshToken);
-    return result;
+  async register(@Body() registerDto: RegisterDto) {
+    return this.authService.register(registerDto);
   }
 
   // Rate limit on login: 5 attempts per 60s
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  async login(
-    @Body() loginDto: LoginDto,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const result = await this.authService.login(loginDto);
-    this.setAuthCookies(res, result.accessToken, result.refreshToken);
-    return result;
+  async login(@Body() loginDto: LoginDto) {
+    return this.authService.login(loginDto);
   }
 
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  async refreshTokens(
-    @Body() refreshTokenDto: RefreshTokenDto,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const result = await this.authService.refreshTokens(refreshTokenDto);
-    this.setAuthCookies(res, result.accessToken, result.refreshToken);
-    return result;
+  async refreshTokens(@Body() refreshTokenDto: RefreshTokenDto) {
+    return this.authService.refreshTokens(refreshTokenDto);
   }
 
   @SkipThrottle()

@@ -1,10 +1,13 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThanOrEqual, In } from 'typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { Click } from './entities/click.entity';
 import { Url } from '../urls/entities/url.entity';
+import { verifySignedGuestId } from '../auth/utils/guest-session.util';
+
+type TimeRange = '24h' | '7d' | '30d';
 
 @Injectable()
 export class AnalyticsService {
@@ -18,6 +21,94 @@ export class AnalyticsService {
     private readonly configService: ConfigService,
   ) {
     this.baseUrl = this.configService.get<string>('BASE_URL', 'http://localhost:5000');
+  }
+
+  private getIpAnonymizationKey(): Buffer | null {
+    const dedicatedSalt = this.configService.get<string>('ANALYTICS_IP_SALT');
+    if (dedicatedSalt && dedicatedSalt.trim().length > 0) {
+      return crypto.createHash('sha256').update(dedicatedSalt.trim()).digest();
+    }
+
+    const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET');
+    if (accessSecret && accessSecret.trim().length > 0) {
+      return crypto
+        .createHmac('sha256', accessSecret.trim())
+        .update('zelnk-analytics-ip-salt-v1')
+        .digest();
+    }
+
+    if (this.configService.get<string>('NODE_ENV') === 'production') {
+      return null;
+    }
+
+    return crypto.createHash('sha256').update('zelnk_dev_only_ip_salt').digest();
+  }
+
+  private normalizeRange(range?: string): TimeRange {
+    const clean = (range || '7d').trim().toLowerCase();
+    if (clean === '24h') return '24h';
+    if (clean === '30d') return '30d';
+    return '7d';
+  }
+
+  private buildTimeBuckets(range: TimeRange): {
+    since: Date;
+    truncUnit: 'hour' | 'day';
+    buckets: { key: string; date: string; clicks: number }[];
+  } {
+    const now = new Date();
+    const buckets: { key: string; date: string; clicks: number }[] = [];
+
+    if (range === '24h') {
+      const since = new Date(now.getTime() - 23 * 60 * 60 * 1000);
+      since.setUTCMinutes(0, 0, 0);
+      for (let i = 0; i < 24; i++) {
+        const d = new Date(since.getTime() + i * 60 * 60 * 1000);
+        const key = d.toISOString().slice(0, 13); // YYYY-MM-DDTHH
+        const label = `${String(d.getUTCHours()).padStart(2, '0')}:00`;
+        buckets.push({ key, date: label, clicks: 0 });
+      }
+      return { since, truncUnit: 'hour', buckets };
+    }
+
+    const days = range === '30d' ? 30 : 7;
+    const since = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (days - 1)),
+    );
+    for (let i = 0; i < days; i++) {
+      const d = new Date(since.getTime() + i * 24 * 60 * 60 * 1000);
+      const key = d.toISOString().slice(0, 10); // YYYY-MM-DD
+      const label = d.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      });
+      buckets.push({ key, date: label, clicks: 0 });
+    }
+    return { since, truncUnit: 'day', buckets };
+  }
+
+  private applyOwnerScope(
+    qb: SelectQueryBuilder<any>,
+    alias: string,
+    userId?: string,
+    userRole?: string,
+    verifiedGuestId?: string | null,
+  ) {
+    if (userRole === 'admin') {
+      return;
+    }
+    if (userId) {
+      qb.andWhere(`${alias}.user_id = :userId`, { userId });
+      return;
+    }
+    if (verifiedGuestId) {
+      qb.andWhere(`${alias}.user_id IS NULL AND ${alias}.guest_id = :guestId`, {
+        guestId: verifiedGuestId,
+      });
+      return;
+    }
+    qb.andWhere('1 = 0');
   }
 
   async recordClick(
@@ -43,26 +134,26 @@ export class AnalyticsService {
 
       // Parse Browser
       let browser = 'Other';
-      if (/edg\//i.test(ua)) {
+      if (/edg(?:a|ios)?\//i.test(ua)) {
         browser = 'Edge';
-      } else if (/chrome|crios/i.test(ua) && !/opr|brave/i.test(ua)) {
+      } else if (/opr\/|opera/i.test(ua)) {
+        browser = 'Opera';
+      } else if (/chrome|crios/i.test(ua) && !/brave/i.test(ua)) {
         browser = 'Chrome';
-      } else if (/safari/i.test(ua) && !/chrome/i.test(ua)) {
+      } else if (/safari/i.test(ua) && !/chrome|crios/i.test(ua)) {
         browser = 'Safari';
       } else if (/firefox|fxios/i.test(ua)) {
         browser = 'Firefox';
-      } else if (/opera|opr\//i.test(ua)) {
-        browser = 'Opera';
       }
 
       // Parse OS
       let os = 'Other';
       if (/windows/i.test(ua)) {
         os = 'Windows';
-      } else if (/macintosh|mac os x/i.test(ua)) {
-        os = 'macOS';
       } else if (/iphone|ipad|ipod/i.test(ua)) {
         os = 'iOS';
+      } else if (/macintosh|mac os x/i.test(ua)) {
+        os = 'macOS';
       } else if (/android/i.test(ua)) {
         os = 'Android';
       } else if (/linux/i.test(ua)) {
@@ -80,11 +171,11 @@ export class AnalyticsService {
         }
       }
 
-      // Anonymize IP with keyed HMAC using access secret as salt to prevent rainbow table de-anonymization
-      const salt = this.configService.get<string>('JWT_ACCESS_SECRET') || 'zelnk_secret_salt_2026';
-      const ip_hash = ip
-        ? crypto.createHmac('sha256', salt).update(ip).digest('hex').substring(0, 32)
-        : null;
+      const ipKey = this.getIpAnonymizationKey();
+      const ip_hash =
+        ip && ipKey
+          ? crypto.createHmac('sha256', ipKey).update(ip).digest('hex').substring(0, 32)
+          : null;
 
       const click = this.clicksRepository.create({
         url_id: urlId,
@@ -101,17 +192,15 @@ export class AnalyticsService {
     }
   }
 
-  async getOverview(userId?: string, userRole?: string) {
-    // Template for 7 days
-    const past7Days: { date: string; clicks: number }[] = [];
-    const now = new Date();
-
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      past7Days.push({ date: dateStr, clicks: 0 });
-    }
+  async getOverview(
+    userId?: string,
+    userRole?: string,
+    range?: string,
+    guestId?: string,
+  ) {
+    const normalizedRange = this.normalizeRange(range);
+    const { since, truncUnit, buckets } = this.buildTimeBuckets(normalizedRange);
+    const verifiedGuestId = userId ? null : verifySignedGuestId(guestId, this.configService);
 
     const deviceDistribution = [
       { name: 'Desktop', value: 0 },
@@ -127,184 +216,243 @@ export class AnalyticsService {
       { name: 'Other', value: 0 },
     ];
 
-    // Data Privacy Guard: Unauthenticated visitors must NEVER see system-wide stats or private links
-    if (!userId && userRole !== 'admin') {
+    // Data Privacy Guard: Unauthenticated visitors without a valid signed guest session see zeroed stats
+    if (!userId && userRole !== 'admin' && !verifiedGuestId) {
       return {
         totalLinks: 0,
         totalClicks: 0,
         activeLinks: 0,
-        clickVolumeTrend: past7Days,
+        clickVolumeTrend: buckets.map(({ date, clicks }) => ({ date, clicks })),
         deviceDistribution,
         browserDistribution,
         topLinks: [],
       };
     }
 
-    const urlWhere: any = {};
-    if (userId && userRole !== 'admin') {
-      urlWhere.user_id = userId;
+    const now = new Date();
+    const summaryQb = this.urlsRepository
+      .createQueryBuilder('u')
+      .select('COUNT(*)', 'totalLinks')
+      .addSelect('COALESCE(SUM(u.clicks_count), 0)', 'totalClicks')
+      .addSelect(
+        `COALESCE(SUM(CASE WHEN u.is_active = true AND (u.expires_at IS NULL OR u.expires_at > :now) AND (u.max_clicks IS NULL OR u.clicks_count < u.max_clicks) THEN 1 ELSE 0 END), 0)`,
+        'activeLinks',
+      )
+      .setParameter('now', now);
+    this.applyOwnerScope(summaryQb, 'u', userId, userRole, verifiedGuestId);
+
+    const topLinksQb = this.urlsRepository
+      .createQueryBuilder('u')
+      .orderBy('u.clicks_count', 'DESC')
+      .take(5);
+    this.applyOwnerScope(topLinksQb, 'u', userId, userRole, verifiedGuestId);
+
+    const bucketExpr =
+      truncUnit === 'hour'
+        ? `TO_CHAR(DATE_TRUNC('hour', click.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24')`
+        : `TO_CHAR(DATE_TRUNC('day', click.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD')`;
+
+    const trendQb = this.clicksRepository
+      .createQueryBuilder('click')
+      .innerJoin('click.url', 'u')
+      .select(bucketExpr, 'bucket')
+      .addSelect('COUNT(*)', 'count')
+      .where('click.created_at >= :since', { since })
+      .groupBy('bucket');
+    this.applyOwnerScope(trendQb, 'u', userId, userRole, verifiedGuestId);
+
+    const deviceQb = this.clicksRepository
+      .createQueryBuilder('click')
+      .innerJoin('click.url', 'u')
+      .select('LOWER(click.device_type)', 'name')
+      .addSelect('COUNT(*)', 'count')
+      .where('click.created_at >= :since', { since })
+      .groupBy('LOWER(click.device_type)');
+    this.applyOwnerScope(deviceQb, 'u', userId, userRole, verifiedGuestId);
+
+    const browserQb = this.clicksRepository
+      .createQueryBuilder('click')
+      .innerJoin('click.url', 'u')
+      .select('LOWER(click.browser)', 'name')
+      .addSelect('COUNT(*)', 'count')
+      .where('click.created_at >= :since', { since })
+      .groupBy('LOWER(click.browser)');
+    this.applyOwnerScope(browserQb, 'u', userId, userRole, verifiedGuestId);
+
+    const [summaryRow, topLinks, trendRows, deviceRows, browserRows] = await Promise.all([
+      summaryQb.getRawOne(),
+      topLinksQb.getMany(),
+      trendQb.getRawMany(),
+      deviceQb.getRawMany(),
+      browserQb.getRawMany(),
+    ]);
+
+    const bucketMap = new Map(buckets.map((b) => [b.key, b]));
+    for (const row of trendRows) {
+      const target = bucketMap.get(row.bucket);
+      if (target) {
+        target.clicks = parseInt(row.count, 10) || 0;
+      }
     }
 
-    const [urls, totalLinks] = await this.urlsRepository.findAndCount({
-      where: urlWhere,
-      order: { clicks_count: 'DESC' },
-    });
-
-    const activeLinks = urls.filter((u) => {
-      const isExpired =
-        (u.expires_at !== null && new Date() > u.expires_at) ||
-        (u.max_clicks !== null && u.clicks_count >= u.max_clicks);
-      return u.is_active && !isExpired;
-    }).length;
-    const totalClicks = urls.reduce((sum, u) => sum + u.clicks_count, 0);
-
-    const urlIds = urls.map((u) => u.id);
-
-    if (urlIds.length > 0) {
-      const sevenDaysAgo = new Date();
-      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-      // Perform SQL-level IN(...) filter to prevent OOM / N+1 loading of all clicks
-      const filteredClicks = await this.clicksRepository.find({
-        where: {
-          url_id: In(urlIds),
-          created_at: MoreThanOrEqual(sevenDaysAgo),
-        },
-      });
-
-      filteredClicks.forEach((click) => {
-        const clickDateStr = click.created_at.toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-        });
-        const trendItem = past7Days.find((t) => t.date === clickDateStr);
-        if (trendItem) trendItem.clicks++;
-
-        // Device
-        const devItem = deviceDistribution.find(
-          (d) => d.name.toLowerCase() === click.device_type.toLowerCase(),
-        );
-        if (devItem) devItem.value++;
-
-        // Browser
-        const brItem = browserDistribution.find(
-          (b) => b.name.toLowerCase() === click.browser.toLowerCase(),
-        );
-        if (brItem) brItem.value++;
-      });
+    for (const row of deviceRows) {
+      const devItem = deviceDistribution.find((d) => d.name.toLowerCase() === row.name);
+      if (devItem) devItem.value = parseInt(row.count, 10) || 0;
     }
 
-    // Fallback baseline for demo charts if fresh installation with 0 historical clicks
-    if (past7Days.every((p) => p.clicks === 0) && totalClicks > 0) {
-      past7Days[past7Days.length - 1].clicks = totalClicks;
+    for (const row of browserRows) {
+      const brItem = browserDistribution.find((b) => b.name.toLowerCase() === row.name);
+      if (brItem) {
+        brItem.value = parseInt(row.count, 10) || 0;
+      } else {
+        const otherItem = browserDistribution.find((b) => b.name === 'Other');
+        if (otherItem) otherItem.value += parseInt(row.count, 10) || 0;
+      }
     }
 
     return {
-      totalLinks,
-      totalClicks,
-      activeLinks,
-      clickVolumeTrend: past7Days,
+      totalLinks: parseInt(summaryRow?.totalLinks || '0', 10),
+      totalClicks: parseInt(summaryRow?.totalClicks || '0', 10),
+      activeLinks: parseInt(summaryRow?.activeLinks || '0', 10),
+      clickVolumeTrend: buckets.map(({ date, clicks }) => ({ date, clicks })),
       deviceDistribution,
       browserDistribution,
-      topLinks: urls.slice(0, 5),
+      topLinks,
     };
   }
 
-  async getUrlAnalytics(urlId: string, userId?: string, userRole?: string) {
+  async getUrlAnalytics(
+    urlId: string,
+    userId?: string,
+    userRole?: string,
+    guestId?: string,
+  ) {
     const url = await this.urlsRepository.findOne({ where: { id: urlId } });
     if (!url) {
       throw new NotFoundException(`URL with ID "${urlId}" not found`);
     }
 
-    // Ownership check: Admin can access all; users can only access their own
-    if (!userId) {
-      throw new ForbiddenException('Authentication required to access analytics');
-    }
-    if (userRole !== 'admin' && url.user_id !== userId) {
-      throw new ForbiddenException('You do not have access to analytics for this route');
+    const verifiedGuestId = userId ? null : verifySignedGuestId(guestId, this.configService);
+
+    // Ownership check: Admin sees all; registered owner or matching signed guest session sees their own
+    if (userRole !== 'admin') {
+      const isOwner = url.user_id
+        ? Boolean(userId && url.user_id === userId)
+        : Boolean(url.guest_id && verifiedGuestId && url.guest_id === verifiedGuestId);
+      if (!isOwner) {
+        throw new ForbiddenException('You do not have access to analytics for this route');
+      }
     }
 
     const isExpired =
       (url.expires_at !== null && new Date() > url.expires_at) ||
       (url.max_clicks !== null && url.clicks_count >= url.max_clicks);
 
-    const clicks = await this.clicksRepository.find({
-      where: { url_id: urlId },
-      order: { created_at: 'DESC' },
-      take: 1000,
-    });
+    const { since, buckets } = this.buildTimeBuckets('7d');
 
-    const uniqueIps = new Set(clicks.map((c) => c.ip_hash).filter(Boolean));
-    const uniqueClicks = uniqueIps.size;
+    const [
+      clickStatsRow,
+      trendRows,
+      deviceRows,
+      browserRows,
+      osRows,
+      referrerRows,
+      recentClicksEntities,
+    ] = await Promise.all([
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select('COUNT(*)', 'recorded')
+        .addSelect('COUNT(DISTINCT c.ip_hash)', 'uniqueClicks')
+        .where('c.url_id = :urlId', { urlId })
+        .getRawOne(),
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select(`TO_CHAR(DATE_TRUNC('day', c.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD')`, 'bucket')
+        .addSelect('COUNT(*)', 'count')
+        .where('c.url_id = :urlId AND c.created_at >= :since', { urlId, since })
+        .groupBy('bucket')
+        .getRawMany(),
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select('LOWER(c.device_type)', 'name')
+        .addSelect('COUNT(*)', 'count')
+        .where('c.url_id = :urlId', { urlId })
+        .groupBy('LOWER(c.device_type)')
+        .getRawMany(),
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select('c.browser', 'name')
+        .addSelect('COUNT(*)', 'count')
+        .where('c.url_id = :urlId', { urlId })
+        .groupBy('c.browser')
+        .getRawMany(),
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select('c.os', 'name')
+        .addSelect('COUNT(*)', 'count')
+        .where('c.url_id = :urlId', { urlId })
+        .groupBy('c.os')
+        .getRawMany(),
+      this.clicksRepository
+        .createQueryBuilder('c')
+        .select('c.referrer', 'referrer')
+        .addSelect('COUNT(*)', 'count')
+        .where('c.url_id = :urlId', { urlId })
+        .groupBy('c.referrer')
+        .orderBy('count', 'DESC')
+        .limit(10)
+        .getRawMany(),
+      this.clicksRepository.find({
+        where: { url_id: urlId },
+        order: { created_at: 'DESC' },
+        take: 25,
+      }),
+    ]);
 
-    // Past 7 Days Daily Trend
-    const past7Days: { date: string; clicks: number }[] = [];
-    const now = new Date();
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      past7Days.push({ date: dateStr, clicks: 0 });
+    const bucketMap = new Map(buckets.map((b) => [b.key, b]));
+    for (const row of trendRows) {
+      const target = bucketMap.get(row.bucket);
+      if (target) {
+        target.clicks = parseInt(row.count, 10) || 0;
+      }
     }
 
-    // Devices, Browsers, OS & Referrers counters
     const deviceCounts: Record<string, number> = { Desktop: 0, Mobile: 0, Tablet: 0 };
-    const browserCounts: Record<string, number> = {};
-    const osCounts: Record<string, number> = {};
-    const referrerCounts: Record<string, number> = {};
+    for (const row of deviceRows) {
+      const raw = row.name || 'desktop';
+      const formatted = raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
+      deviceCounts[formatted] = (deviceCounts[formatted] || 0) + (parseInt(row.count, 10) || 0);
+    }
 
-    clicks.forEach((c) => {
-      const dateStr = c.created_at.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-      });
-      const trend = past7Days.find((t) => t.date === dateStr);
-      if (trend) trend.clicks++;
-
-      // Device
-      const dev = c.device_type
-        ? c.device_type.charAt(0).toUpperCase() + c.device_type.slice(1).toLowerCase()
-        : 'Desktop';
-      deviceCounts[dev] = (deviceCounts[dev] || 0) + 1;
-
-      // Browser
-      const br = c.browser || 'Other';
-      browserCounts[br] = (browserCounts[br] || 0) + 1;
-
-      // OS
-      const os = c.os || 'Other';
-      osCounts[os] = (osCounts[os] || 0) + 1;
-
-      // Referrer
-      const ref = c.referrer || 'Direct / Bookmarks';
-      referrerCounts[ref] = (referrerCounts[ref] || 0) + 1;
-    });
-
-    // Format distributions
     const deviceDistribution = Object.keys(deviceCounts).map((k) => ({
       name: k,
       value: deviceCounts[k],
     }));
-    const browserDistribution = Object.keys(browserCounts).map((k) => ({
-      name: k,
-      value: browserCounts[k],
-    }));
-    const osDistribution = Object.keys(osCounts).map((k) => ({
-      name: k,
-      value: osCounts[k],
+
+    const browserDistribution = browserRows.map((r) => ({
+      name: r.name || 'Other',
+      value: parseInt(r.count, 10) || 0,
     }));
 
-    const totalRecorded = clicks.length || 1;
-    const referrers = Object.entries(referrerCounts)
-      .map(([referrer, count]) => ({
-        referrer,
+    const osDistribution = osRows.map((r) => ({
+      name: r.name || 'Other',
+      value: parseInt(r.count, 10) || 0,
+    }));
+
+    const clicksRecorded = parseInt(clickStatsRow?.recorded || '0', 10);
+    const uniqueClicks = parseInt(clickStatsRow?.uniqueClicks || '0', 10);
+    const denom = clicksRecorded || 1;
+
+    const referrers = referrerRows.map((r) => {
+      const count = parseInt(r.count, 10) || 0;
+      return {
+        referrer: r.referrer || 'Direct / Bookmarks',
         count,
-        percentage: Math.round((count / totalRecorded) * 100),
-      }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 10);
+        percentage: Math.round((count / denom) * 100),
+      };
+    });
 
-    const recentClicks = clicks.slice(0, 25).map((c) => ({
+    const recentClicks = recentClicksEntities.map((c) => ({
       id: c.id,
       clicked_at: c.created_at,
       device_type: c.device_type,
@@ -318,7 +466,7 @@ export class AnalyticsService {
       const cleanDomain = url.domain.trim();
       baseUrlToUse = cleanDomain.startsWith('http')
         ? cleanDomain
-        : `http://${cleanDomain}`;
+        : `https://${cleanDomain}`;
     }
 
     return {
@@ -340,9 +488,9 @@ export class AnalyticsService {
       stats: {
         totalClicks: url.clicks_count,
         uniqueClicks,
-        clicksRecorded: clicks.length,
+        clicksRecorded,
       },
-      trend: past7Days,
+      trend: buckets.map(({ date, clicks }) => ({ date, clicks })),
       deviceDistribution,
       browserDistribution,
       osDistribution,

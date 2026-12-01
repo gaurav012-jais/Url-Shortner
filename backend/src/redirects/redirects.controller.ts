@@ -16,6 +16,16 @@ import * as bcrypt from 'bcrypt';
 import { UrlsService } from '../urls/urls.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AdminService } from '../admin/admin.service';
+import { isPaidPlanActive } from '../users/utils/plan.util';
+
+function escapeHtml(s: string): string {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;');
+}
 
 @Controller()
 export class RedirectsController {
@@ -37,7 +47,11 @@ export class RedirectsController {
     this.frontendUrl = rawFrontend.split(',')[0].trim();
   }
 
-  private checkRateLimit(ip: string): { allowed: boolean; retryAfterSeconds: number } {
+  private checkRateLimit(ip: string): {
+    allowed: boolean;
+    retryAfterSeconds: number;
+    remainingAttempts: number;
+  } {
     const now = Date.now();
     const attempts = (this.ipAttempts.get(ip) || []).filter(
       (t) => now - t < this.rateLimitWindowMs,
@@ -49,7 +63,7 @@ export class RedirectsController {
         1,
         Math.ceil((oldest + this.rateLimitWindowMs - now) / 1000),
       );
-      return { allowed: false, retryAfterSeconds };
+      return { allowed: false, retryAfterSeconds, remainingAttempts: 0 };
     }
 
     attempts.push(now);
@@ -64,17 +78,16 @@ export class RedirectsController {
       }
     }
 
-    return { allowed: true, retryAfterSeconds: 0 };
+    return {
+      allowed: true,
+      retryAfterSeconds: 0,
+      remainingAttempts: Math.max(0, this.maxAttemptsPerWindow - attempts.length),
+    };
   }
 
   private getClientIp(req: Request): string {
-    if (req.ip) return req.ip;
-    const forwarded = req.headers['x-forwarded-for'] as string | undefined;
-    if (forwarded) {
-      const ips = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-      return ips[0] || req.socket?.remoteAddress || '127.0.0.1';
-    }
-    return req.socket?.remoteAddress || '127.0.0.1';
+    // Rely on Express trust proxy setting instead of reading spoofable leftmost X-Forwarded-For headers
+    return req.ip || req.socket?.remoteAddress || '127.0.0.1';
   }
 
   @Get()
@@ -113,22 +126,20 @@ export class RedirectsController {
 
       const url = await this.urlsService.findByCode(shortCode, false);
 
-      // 2. Global Free Tier Click Limit Quota Check (Guest links or Free tier user links)
-      const isCreatorFree =
-        !url.user_id ||
-        (url.user &&
-          url.user.role !== 'admin' &&
-          (url.user.plan === 'free' || !url.user.plan));
+      // 2. Global Free Tier Click Limit Quota Check (Guest links or Free/Expired tier user links)
+      const isCreatorFree = !url.user_id || !isPaidPlanActive(url.user);
+      const freeLimit =
+        isCreatorFree && settings.free_tier_max_clicks > 0
+          ? settings.free_tier_max_clicks
+          : null;
 
-      if (isCreatorFree && settings.free_tier_max_clicks > 0) {
-        if (url.clicks_count >= settings.free_tier_max_clicks) {
-          return res.status(HttpStatus.GONE).send(
-            this.renderErrorPage(
-              'Bandwidth Quota Exceeded (410)',
-              `This short link has reached its Free Tier bandwidth limit of ${settings.free_tier_max_clicks} clicks. The creator can upgrade to Pro for unlimited bandwidth and clicks.`,
-            ),
-          );
-        }
+      if (freeLimit !== null && url.clicks_count >= freeLimit) {
+        return res.status(HttpStatus.GONE).send(
+          this.renderErrorPage(
+            'Bandwidth Quota Exceeded (410)',
+            `This short link has reached its Free Tier bandwidth limit of ${settings.free_tier_max_clicks} clicks. The creator can upgrade to Pro for unlimited bandwidth and clicks.`,
+          ),
+        );
       }
 
       // Password Protection check
@@ -149,8 +160,16 @@ export class RedirectsController {
         );
       }
 
-      // Increment click count & record click telemetry
-      await this.urlsService.incrementClicks(url.id);
+      // Atomically consume click quota & record telemetry
+      const consumed = await this.urlsService.consumeClick(url.id, freeLimit);
+      if (!consumed) {
+        return res.status(HttpStatus.GONE).send(
+          this.renderErrorPage(
+            'Link Limit Reached / Expired (410)',
+            'This short link is no longer accepting clicks because its quota or expiration limit was reached.',
+          ),
+        );
+      }
       this.analyticsService.recordClick(url.id, {
         ip: clientIp,
         userAgent: req.headers['user-agent'],
@@ -224,24 +243,38 @@ export class RedirectsController {
 
       const url = await this.urlsService.findByCode(shortCode, false);
 
-      // 2. Global Free Tier Click Limit Quota Check (Guest links or Free tier user links)
-      const isCreatorFree =
-        !url.user_id ||
-        (url.user &&
-          url.user.role !== 'admin' &&
-          (url.user.plan === 'free' || !url.user.plan));
+      // 2. Global Free Tier Click Limit Quota Check (Guest links or Free/Expired tier user links)
+      const isCreatorFree = !url.user_id || !isPaidPlanActive(url.user);
+      const freeLimit =
+        isCreatorFree && settings.free_tier_max_clicks > 0
+          ? settings.free_tier_max_clicks
+          : null;
 
-      if (isCreatorFree && settings.free_tier_max_clicks > 0) {
-        if (url.clicks_count >= settings.free_tier_max_clicks) {
+      if (freeLimit !== null && url.clicks_count >= freeLimit) {
+        return res.status(HttpStatus.GONE).send(
+          this.renderErrorPage(
+            'Bandwidth Quota Exceeded (410)',
+            `This short link has reached its Free Tier bandwidth limit of ${settings.free_tier_max_clicks} clicks. The creator can upgrade to Pro for unlimited bandwidth and clicks.`,
+          ),
+        );
+      }
+
+      if (!url.password_hash) {
+        // Never allow POST requests on non-password links to bypass click counting & analytics
+        const consumed = await this.urlsService.consumeClick(url.id, freeLimit);
+        if (!consumed) {
           return res.status(HttpStatus.GONE).send(
             this.renderErrorPage(
-              'Bandwidth Quota Exceeded (410)',
-              `This short link has reached its Free Tier bandwidth limit of ${settings.free_tier_max_clicks} clicks. The creator can upgrade to Pro for unlimited bandwidth and clicks.`,
+              'Link Limit Reached / Expired (410)',
+              'This short link is no longer accepting clicks because its quota or expiration limit was reached.',
             ),
           );
         }
-      }
-      if (!url.password_hash) {
+        this.analyticsService.recordClick(url.id, {
+          ip: clientIp,
+          userAgent: req.headers['user-agent'],
+          referrer: (req.headers['referer'] || req.headers['referrer']) as string,
+        });
         return res.redirect(HttpStatus.FOUND, url.original_url);
       }
 
@@ -259,7 +292,7 @@ export class RedirectsController {
       if (!rateLimit.allowed) {
         return res
           .status(HttpStatus.TOO_MANY_REQUESTS)
-          .send(this.renderRateLimitPage(rateLimit.retryAfterSeconds));
+          .send(this.renderRateLimitPage(rateLimit.retryAfterSeconds, shortCode));
       }
 
       const rawBody = req.body;
@@ -276,6 +309,7 @@ export class RedirectsController {
           this.renderPasswordPage(
             shortCode,
             'Passcode cannot exceed 100 characters.',
+            rateLimit.remainingAttempts,
           ),
         );
       }
@@ -285,10 +319,11 @@ export class RedirectsController {
         // Record failed attempt for auditing/owner telemetry without deactivating the link globally
         await this.urlsService.recordFailedPasswordAttempt(url.id);
 
-        return res.send(
+        return res.status(HttpStatus.UNAUTHORIZED).send(
           this.renderPasswordPage(
             shortCode,
             'Incorrect passcode. Please check the passcode and try again.',
+            rateLimit.remainingAttempts,
           ),
         );
       }
@@ -296,8 +331,16 @@ export class RedirectsController {
       // Valid passcode: reset failed attempts
       await this.urlsService.resetFailedPasswordAttempts(url.id);
 
-      // Increment click count & record telemetry
-      await this.urlsService.incrementClicks(url.id);
+      // Atomically consume click quota & record telemetry
+      const consumed = await this.urlsService.consumeClick(url.id, freeLimit);
+      if (!consumed) {
+        return res.status(HttpStatus.GONE).send(
+          this.renderErrorPage(
+            'Link Limit Reached / Expired (410)',
+            'This short link is no longer accepting clicks because its quota or expiration limit was reached.',
+          ),
+        );
+      }
       this.analyticsService.recordClick(url.id, {
         ip: clientIp,
         userAgent: req.headers['user-agent'],
@@ -325,10 +368,12 @@ export class RedirectsController {
   private renderPasswordPage(
     shortCode: string,
     errorMessage?: string,
-    remainingAttempts: number = 10,
+    remainingAttempts: number = this.maxAttemptsPerWindow,
   ): string {
-    const isCritical = remainingAttempts <= 3;
-    const isWarning = remainingAttempts < 10;
+    const safeCode = escapeHtml(shortCode);
+    const safeError = errorMessage ? escapeHtml(errorMessage) : undefined;
+    const isCritical = remainingAttempts <= 2;
+    const isWarning = remainingAttempts < this.maxAttemptsPerWindow;
 
     return `
       <!DOCTYPE html>
@@ -465,21 +510,21 @@ export class RedirectsController {
           ${
             isWarning
               ? `<div class="attempts-pill">
-                  ⚠️ ${remainingAttempts} of 10 attempts remaining
+                  ⚠️ ${remainingAttempts} of ${this.maxAttemptsPerWindow} attempts remaining this minute
                  </div>`
               : ''
           }
 
           ${
-            errorMessage
+            safeError
               ? `<div class="error-box">
                   <span>⚠️</span>
-                  <div>${errorMessage}</div>
+                  <div>${safeError}</div>
                 </div>`
               : ''
           }
 
-          <form method="POST" action="/${shortCode}">
+          <form method="POST" action="/${safeCode}">
             <input type="password" name="password" placeholder="Enter link passcode" required autofocus autocomplete="current-password" />
             <button type="submit">Unlock &amp; Proceed &rarr;</button>
           </form>
@@ -490,13 +535,16 @@ export class RedirectsController {
     `;
   }
 
-  private renderRateLimitPage(retryAfterSeconds: number): string {
+  private renderRateLimitPage(retryAfterSeconds: number, shortCode = ''): string {
+    const safeSeconds = Math.max(1, Math.floor(retryAfterSeconds));
+    const safeCode = escapeHtml(shortCode.replace(/^\/+/, ''));
     return `
       <!DOCTYPE html>
       <html lang="en">
       <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta http-equiv="refresh" content="${safeSeconds};url=/${safeCode}" />
         <title>Too Many Attempts - ZeLnk</title>
         <style>
           * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -588,42 +636,20 @@ export class RedirectsController {
           <h1>Rate Limit Exceeded</h1>
           <p>Too many passcode attempts were made from your IP address. To prevent brute-force attacks, access is temporarily paused.</p>
           <div class="timer-box">
-            <div class="timer-val" id="countdown">${retryAfterSeconds}s</div>
-            <div class="timer-label">Please wait before trying again</div>
+            <div class="timer-val">${safeSeconds}s</div>
+            <div class="timer-label">This page will automatically refresh after cooldown</div>
           </div>
-          <button class="btn" onclick="window.location.reload()">Retry Now</button>
+          <a href="/${safeCode}" class="btn">Retry Now</a>
         </div>
-        <script>
-          let seconds = ${retryAfterSeconds};
-          const el = document.getElementById('countdown');
-          const interval = setInterval(() => {
-            seconds--;
-            if (seconds <= 0) {
-              clearInterval(interval);
-              el.innerText = 'Ready!';
-              window.location.reload();
-            } else {
-              el.innerText = seconds + 's';
-            }
-          }, 1000);
-        </script>
       </body>
       </html>
     `;
   }
 
   private renderErrorPage(title: string, message: string): string {
-    const esc = (s: string) =>
-      s.replace(/&/g, '&amp;')
-       .replace(/</g, '&lt;')
-       .replace(/>/g, '&gt;')
-       .replace(/"/g, '&quot;')
-       .replace(/'/g, '&#x27;');
-
-    const safeTitle = esc(title);
-    const safeMessage = esc(message);
-    // frontendUrl comes from config (not user input), but escape anyway for safety
-    const safeFrontendUrl = esc(this.frontendUrl);
+    const safeTitle = escapeHtml(title);
+    const safeMessage = escapeHtml(message);
+    const safeFrontendUrl = escapeHtml(this.frontendUrl);
 
     return `
       <!DOCTYPE html>

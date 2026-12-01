@@ -13,7 +13,11 @@ import {
 } from '@nestjs/common';
 import { AdminService } from './admin.service';
 import { AdminGuard } from '../auth/guards/admin.guard';
+import { CurrentUser } from '../auth/decorators/get-user.decorator';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
+import { UpdateUserRoleDto } from './dto/update-user-role.dto';
+import { UpdateUserPlanDto } from './dto/update-user-plan.dto';
+import { UpdateUserStatusDto } from './dto/update-user-status.dto';
 
 @Controller('api/admin')
 export class AdminController {
@@ -92,27 +96,29 @@ export class AdminController {
   @UseGuards(AdminGuard)
   async updateUserRole(
     @Param('id') id: string,
-    @Body('role') role: 'admin' | 'user',
+    @Body() dto: UpdateUserRoleDto,
+    @CurrentUser('id') adminId: string,
   ) {
-    return this.adminService.updateUserRole(id, role);
+    return this.adminService.updateUserRole(id, dto.role, adminId);
   }
 
   @Patch('users/:id/plan')
   @UseGuards(AdminGuard)
   async updateUserPlan(
     @Param('id') id: string,
-    @Body('plan') plan: 'free' | 'pro' | 'enterprise',
+    @Body() dto: UpdateUserPlanDto,
   ) {
-    return this.adminService.updateUserPlan(id, plan);
+    return this.adminService.updateUserPlan(id, dto.plan);
   }
 
   @Patch('users/:id/status')
   @UseGuards(AdminGuard)
   async updateUserStatus(
     @Param('id') id: string,
-    @Body('is_active') isActive: boolean,
+    @Body() dto: UpdateUserStatusDto,
+    @CurrentUser('id') adminId: string,
   ) {
-    return this.adminService.updateUserStatus(id, isActive);
+    return this.adminService.updateUserStatus(id, dto.is_active, adminId);
   }
 }
 

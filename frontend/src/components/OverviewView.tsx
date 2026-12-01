@@ -30,20 +30,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [quickUrl, setQuickUrl] = useState('');
   const [quickAlias, setQuickAlias] = useState('');
   const [loadingQuick, setLoadingQuick] = useState(false);
-  const [timeRange, setTimeRange] = useState<'24h' | '7D' | '30D'>('7D');
+  const [timeRange, setTimeRange] = useState<'24h' | '7d' | '30d'>('7d');
 
-  const fetchAnalytics = async () => {
+  const fetchAnalytics = async (range: '24h' | '7d' | '30d' = timeRange) => {
     try {
-      const res = await analyticsApi.getOverview();
+      const res = await analyticsApi.getOverview(range);
       setAnalytics(res);
     } catch (err) {
       console.error('Failed to load telemetry:', err);
     }
   };
 
+  const urlsSignature = `${urls.length}:${urls.reduce((sum, u) => sum + u.clicks_count, 0)}`;
+
   useEffect(() => {
-    fetchAnalytics();
-  }, [urls]);
+    fetchAnalytics(timeRange);
+  }, [timeRange, urlsSignature]);
 
   const handleQuickShorten = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,17 +252,23 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
 
             <div className="flex items-center bg-surface-container-low p-0.5 rounded-lg self-start border border-outline-variant/30 text-xs">
-              {(['24h', '7D', '30D'] as const).map((r) => (
+              {(
+                [
+                  { id: '24h', label: '24h' },
+                  { id: '7d', label: '7D' },
+                  { id: '30d', label: '30D' },
+                ] as const
+              ).map((r) => (
                 <button
-                  key={r}
-                  onClick={() => setTimeRange(r)}
+                  key={r.id}
+                  onClick={() => setTimeRange(r.id)}
                   className={`px-2 py-0.5 rounded-md font-medium text-[11px] transition ${
-                    timeRange === r
+                    timeRange === r.id
                       ? 'bg-surface-container-lowest text-primary shadow-sm font-semibold'
                       : 'text-on-surface-variant hover:text-on-surface'
                   }`}
                 >
-                  {r}
+                  {r.label}
                 </button>
               ))}
             </div>

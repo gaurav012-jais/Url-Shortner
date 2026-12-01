@@ -16,11 +16,13 @@ import { customAlphabet } from 'nanoid';
 import * as QRCode from 'qrcode';
 import * as bcrypt from 'bcrypt';
 import { Url } from './entities/url.entity';
-import { User, UserRole, SubscriptionPlan } from '../users/entities/user.entity';
+import { User } from '../users/entities/user.entity';
 import { CreateUrlDto } from './dto/create-url.dto';
 import { BulkCreateUrlDto } from './dto/bulk-create-url.dto';
 import { UrlResponseDto } from './dto/url-response.dto';
-import { fetchUrlMetadata } from './utils/metadata-fetcher.util';
+import { fetchUrlMetadata, isBlockedHostname } from './utils/metadata-fetcher.util';
+import { verifySignedGuestId } from '../auth/utils/guest-session.util';
+import { isPaidPlanActive, getEffectivePlan } from '../users/utils/plan.util';
 
 // 62 alphanumeric characters (Base62)
 const BASE62_ALPHABET =
@@ -128,8 +130,19 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userId?: string,
     guestId?: string,
   ): Promise<UrlResponseDto> {
-    const { original_url, custom_alias, title, expires_at, max_clicks, domain, tags, password } =
-      createUrlDto;
+    const {
+      original_url,
+      custom_alias,
+      title,
+      expires_at,
+      max_clicks,
+      domain,
+      tags,
+      password,
+      fetch_metadata,
+    } = createUrlDto;
+
+    const verifiedGuestId = userId ? null : verifySignedGuestId(guestId, this.configService);
 
     let shortCode: string;
     let isCustom = false;
@@ -147,10 +160,11 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    // Prevent self-referential redirect loops & internal shortener chaining
+    // Prevent self-referential redirect loops & internal/private/metadata destination URLs
     try {
       const parsedOriginal = new URL(original_url);
       const originalHost = parsedOriginal.host.toLowerCase();
+      const originalHostname = parsedOriginal.hostname.toLowerCase();
       let baseHost = 'localhost:5000';
       try {
         baseHost = new URL(this.baseUrl).host.toLowerCase();
@@ -161,6 +175,9 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
         'localhost:5000',
         'localhost:3000',
         'localhost:5173',
+        '127.0.0.1:5000',
+        '127.0.0.1:3000',
+        '127.0.0.1:5173',
         'zelnk.onrender.com',
         'zelnk-backend.onrender.com',
       ];
@@ -170,9 +187,26 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
           'Cannot shorten URLs that point back to this URL shortener (redirect loop protection).',
         );
       }
+
+      if (isBlockedHostname(originalHostname)) {
+        throw new BadRequestException(
+          'Cannot shorten URLs pointing to private, loopback, or internal network addresses.',
+        );
+      }
     } catch (err: any) {
       if (err instanceof BadRequestException) throw err;
     }
+
+    if (userId && expires_at) {
+      const parsedExpiry = new Date(expires_at);
+      if (Number.isNaN(parsedExpiry.getTime()) || parsedExpiry <= new Date()) {
+        throw new BadRequestException('Expiration date must be a valid future timestamp.');
+      }
+    }
+
+    const creatorUser = userId
+      ? await this.usersRepo.findOne({ where: { id: userId } })
+      : null;
 
     if (!userId && custom_alias && settings && !settings.allow_custom_alias_free) {
       throw new BadRequestException(
@@ -187,8 +221,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (userId && password) {
-      const user = await this.usersRepo.findOne({ where: { id: userId } });
-      if (user && user.role !== UserRole.ADMIN && (user.plan === 'free' || !user.plan)) {
+      if (!isPaidPlanActive(creatorUser)) {
         const passwordLinksCount = await this.urlsRepository.count({
           where: { user_id: userId, password_hash: Not(IsNull()) },
         });
@@ -201,7 +234,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // Restrict custom branded domains to Pro/Enterprise/Admin
+    // Restrict custom branded domains to active Pro/Enterprise/Admin
     const defaultHost = (() => {
       try {
         return new URL(this.baseUrl).host.toLowerCase();
@@ -220,12 +253,8 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     );
 
     if (isCustomBrandedDomain) {
-      if (!userId) {
-        throw new ForbiddenException('Custom branded domains require a Pro or Enterprise subscription.');
-      }
-      const user = await this.usersRepo.findOne({ where: { id: userId } });
-      if (user && user.role !== UserRole.ADMIN && (user.plan === 'free' || !user.plan)) {
-        throw new ForbiddenException('Custom branded domains require a Pro or Enterprise subscription.');
+      if (!userId || !isPaidPlanActive(creatorUser)) {
+        throw new ForbiddenException('Custom branded domains require an active Pro or Enterprise subscription.');
       }
     }
 
@@ -282,18 +311,20 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       shortCode = generatedCode;
     }
 
-    // Auto-fetch metadata (Title & Favicon) if title is not provided
+    // Auto-fetch metadata (Title & Favicon) if title is not provided and enabled
     let finalTitle = title ? title.trim() : null;
     let finalFavicon: string | null = null;
 
-    try {
-      const metadata = await fetchUrlMetadata(original_url);
-      if (!finalTitle && metadata.title) {
-        finalTitle = metadata.title;
+    if (fetch_metadata !== false) {
+      try {
+        const metadata = await fetchUrlMetadata(original_url);
+        if (!finalTitle && metadata.title) {
+          finalTitle = metadata.title;
+        }
+        finalFavicon = metadata.favicon;
+      } catch {
+        // Continue without blocking
       }
-      finalFavicon = metadata.favicon;
-    } catch {
-      // Continue without blocking
     }
 
     // Expiration Logic:
@@ -319,7 +350,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       domain: isCustomBrandedDomain ? cleanDomain : null,
       tags: tags && tags.length ? tags : null,
       user_id: userId || null,
-      guest_id: userId ? null : (guestId || null),
+      guest_id: verifiedGuestId,
       is_custom_alias: isCustom,
       title: finalTitle,
       favicon: finalFavicon,
@@ -331,8 +362,17 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       failed_password_attempts: 0,
     });
 
-    const savedUrl = await this.urlsRepository.save(url);
-    return this.toResponseDto(savedUrl, true);
+    try {
+      const savedUrl = await this.urlsRepository.save(url);
+      return this.toResponseDto(savedUrl, true);
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        throw new ConflictException(
+          `The short code "${shortCode}" is already taken. Please try another.`,
+        );
+      }
+      throw err;
+    }
   }
 
   async createBulk(
@@ -346,16 +386,15 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     success_count: number;
     failure_count: number;
   }> {
-    // Enforce subscription plan limits for bulk operations
+    // Enforce active subscription plan limits for bulk operations
     let maxAllowed = 10; // Default limit for Guest and Free Starter
     if (userId) {
       const user = await this.usersRepo.findOne({ where: { id: userId } });
-      if (user) {
-        if (user.role === UserRole.ADMIN || user.plan === SubscriptionPlan.ENTERPRISE) {
-          maxAllowed = 500;
-        } else if (user.plan === SubscriptionPlan.PRO) {
-          maxAllowed = 100;
-        }
+      const effectivePlan = getEffectivePlan(user);
+      if (effectivePlan === 'enterprise') {
+        maxAllowed = 500;
+      } else if (effectivePlan === 'pro') {
+        maxAllowed = 100;
       }
     }
 
@@ -368,16 +407,24 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     const created: UrlResponseDto[] = [];
     const failed: { original_url: string; reason: string }[] = [];
 
-    for (const item of bulkDto.urls) {
-      try {
-        const result = await this.create(item, userId, guestId);
-        created.push(result);
-      } catch (err: any) {
-        failed.push({
-          original_url: item.original_url,
-          reason: err?.message || 'Failed to shorten URL',
-        });
-      }
+    // Process in bounded chunks to avoid long sequential blocking
+    const CHUNK_SIZE = 5;
+    for (let i = 0; i < bulkDto.urls.length; i += CHUNK_SIZE) {
+      const chunk = bulkDto.urls.slice(i, i + CHUNK_SIZE);
+      const results = await Promise.allSettled(
+        chunk.map((item) => this.create(item, userId, guestId)),
+      );
+      results.forEach((res, idx) => {
+        const item = chunk[idx];
+        if (res.status === 'fulfilled') {
+          created.push(res.value);
+        } else {
+          failed.push({
+            original_url: item.original_url,
+            reason: res.reason?.message || 'Failed to shorten URL',
+          });
+        }
+      });
     }
 
     return {
@@ -437,6 +484,29 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     await this.urlsRepository.increment({ id: urlId }, 'clicks_count', 1);
   }
 
+  /**
+   * Atomically increments clicks_count ONLY if the URL is still active,
+   * unexpired, and below both its per-URL max_clicks and global free-tier limit.
+   * Prevents concurrent request race conditions on click quotas.
+   */
+  async consumeClick(urlId: string, freeTierLimit: number | null = null): Promise<boolean> {
+    const qb = this.urlsRepository
+      .createQueryBuilder()
+      .update(Url)
+      .set({ clicks_count: () => '"clicks_count" + 1' })
+      .where('id = :id', { id: urlId })
+      .andWhere('is_active = true')
+      .andWhere('(expires_at IS NULL OR expires_at > :now)', { now: new Date() })
+      .andWhere('(max_clicks IS NULL OR clicks_count < max_clicks)');
+
+    if (freeTierLimit !== null && freeTierLimit > 0) {
+      qb.andWhere('clicks_count < :freeTierLimit', { freeTierLimit });
+    }
+
+    const result = await qb.execute();
+    return (result.affected || 0) > 0;
+  }
+
   async getPreview(shortCode: string): Promise<UrlResponseDto> {
     const url = await this.urlsRepository.findOne({
       where: { short_code: shortCode },
@@ -448,7 +518,20 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    return this.toResponseDto(url, true);
+    const dto = await this.toResponseDto(url, false);
+
+    // Security Guard: Never expose destination URL or metadata on password-protected links
+    if (url.password_hash) {
+      return {
+        ...dto,
+        original_url: '',
+        title: null,
+        favicon: null,
+        tags: [],
+      };
+    }
+
+    return dto;
   }
 
   async findAll(
@@ -458,16 +541,17 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userRole?: string,
     guestId?: string,
   ): Promise<{ data: UrlResponseDto[]; total: number; page: number; limit: number }> {
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
     const where: any = {};
     if (userRole === 'admin') {
       // Admin sees all links
     } else if (userId) {
       where.user_id = userId;
-    } else if (guestId) {
+    } else if (verifiedGuestId) {
       where.user_id = IsNull();
-      where.guest_id = guestId;
+      where.guest_id = verifiedGuestId;
     } else {
-      // No user and no guest session token: return empty for privacy
+      // No user and no valid signed guest session token: return empty for privacy
       where.id = '00000000-0000-0000-0000-000000000000';
     }
 
@@ -491,6 +575,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userRole?: string,
     guestId?: string,
   ): Promise<UrlResponseDto> {
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
     const url = await this.urlsRepository.findOne({ where: { id } });
     if (!url) {
       throw new NotFoundException(`URL with ID "${id}" not found.`);
@@ -499,13 +584,13 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     if (userRole !== 'admin') {
       const isOwner = url.user_id
         ? url.user_id === userId
-        : Boolean(url.guest_id && guestId && url.guest_id === guestId);
+        : Boolean(url.guest_id && verifiedGuestId && url.guest_id === verifiedGuestId);
       if (!isOwner) {
         throw new ForbiddenException('You do not have permission to access this URL.');
       }
     }
 
-    return this.toResponseDto(url, true);
+    return this.toResponseDto(url, false);
   }
 
   async toggleActive(
@@ -514,6 +599,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userRole?: string,
     guestId?: string,
   ): Promise<UrlResponseDto> {
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
     const url = await this.urlsRepository.findOne({ where: { id } });
     if (!url) {
       throw new NotFoundException(`URL with ID "${id}" not found.`);
@@ -522,7 +608,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     if (userRole !== 'admin') {
       const isOwner = url.user_id
         ? url.user_id === userId
-        : Boolean(url.guest_id && guestId && url.guest_id === guestId);
+        : Boolean(url.guest_id && verifiedGuestId && url.guest_id === verifiedGuestId);
       if (!isOwner) {
         throw new ForbiddenException('You do not have permission to modify this URL.');
       }
@@ -577,6 +663,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userRole?: string,
     guestId?: string,
   ): Promise<{ success: boolean; message: string }> {
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
     const url = await this.urlsRepository.findOne({ where: { id } });
     if (!url) {
       throw new NotFoundException(`URL with ID "${id}" not found.`);
@@ -585,7 +672,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     if (userRole !== 'admin') {
       const isOwner = url.user_id
         ? url.user_id === userId
-        : Boolean(url.guest_id && guestId && url.guest_id === guestId);
+        : Boolean(url.guest_id && verifiedGuestId && url.guest_id === verifiedGuestId);
       if (!isOwner) {
         throw new ForbiddenException('You do not have permission to delete this URL.');
       }
@@ -602,17 +689,15 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     guestId: string,
     userId: string,
   ): Promise<{ claimed: number }> {
-    if (!guestId || !userId) return { claimed: 0 };
-    // Validate guestId format strictly
-    if (!/^guest_[a-zA-Z0-9_-]{8,64}$/.test(guestId)) {
-      return { claimed: 0 };
-    }
-    // When a guest registers or logs in, claim the links AND upgrade them to permanent (expires_at = null)
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
+    if (!verifiedGuestId || !userId) return { claimed: 0 };
+
+    // When a guest registers or logs in, claim the verified guest links AND upgrade them to permanent
     const result = await this.urlsRepository
       .createQueryBuilder()
       .update(Url)
       .set({ user_id: userId, guest_id: null, expires_at: null })
-      .where('guest_id = :guestId AND user_id IS NULL', { guestId })
+      .where('guest_id = :guestId AND user_id IS NULL', { guestId: verifiedGuestId })
       .execute();
 
     if (result.affected && result.affected > 0) {

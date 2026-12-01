@@ -41,12 +41,12 @@ export const LinkAnalyticsModal: React.FC<LinkAnalyticsModalProps> = ({ url, onC
 
     fetchDetail();
 
-    // Live update telemetry while modal is open every 4 seconds
+    // Live update telemetry while modal is open every 15 seconds
     const interval = setInterval(() => {
       if (!document.hidden && url) {
         analyticsApi.getUrlAnalytics(url.id).then(setData).catch(() => {});
       }
-    }, 4000);
+    }, 15000);
 
     return () => clearInterval(interval);
   }, [url]);

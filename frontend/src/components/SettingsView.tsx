@@ -11,14 +11,6 @@ interface SettingsViewProps {
   onWorkspaceNameChange?: (name: string) => void;
 }
 
-interface DomainEntry {
-  id: string;
-  domain: string;
-  status: 'active' | 'pending_verification' | 'failed';
-  cname_target: string;
-  isPrimary: boolean;
-}
-
 const getPlatformHost = (): string => {
   const saved = localStorage.getItem('linkflow_preferred_domain');
   if (saved && !saved.includes('localhost') && !saved.includes('127.0.0.1')) {
@@ -55,7 +47,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return propWorkspaceName || localStorage.getItem('zelnk_workspace_name') || 'personal-prod';
   });
   const [defaultDomain, setDefaultDomain] = useState(() => platformHost);
-  const [autoFetchMetadata, setAutoFetchMetadata] = useState(true);
+  const [autoFetchMetadata, setAutoFetchMetadata] = useState(() => {
+    return localStorage.getItem('zelnk_auto_fetch_metadata') !== 'false';
+  });
   const [savedSuccess, setSavedSuccess] = useState(false);
 
   // Profile Picture state
@@ -112,72 +106,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  // Domains state
-  const [newDomain, setNewDomain] = useState('');
-  const [customDomains, setCustomDomains] = useState<DomainEntry[]>([
-    {
-      id: '1',
-      domain: platformHost,
-      status: 'active',
-      cname_target: 'Primary Engine',
-      isPrimary: true,
-    },
-  ]);
-  const [verifyingDomain, setVerifyingDomain] = useState<string | null>(null);
-
-  // API Key state
-  const apiKey = 'lf_live_9f82d1c0a87e411b9920ac';
-  const [copiedKey, setCopiedKey] = useState(false);
-
   const isProOrAdmin =
     currentUser?.role === 'admin' ||
     currentUser?.plan === 'pro' ||
     currentUser?.plan === 'enterprise';
+
+  const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'https://zelnk.onrender.com';
 
   const handleSavePreferences = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanWorkspace = workspaceName.trim() || 'personal-prod';
     localStorage.setItem('zelnk_workspace_name', cleanWorkspace);
     localStorage.setItem('linkflow_preferred_domain', defaultDomain.trim());
+    localStorage.setItem('zelnk_auto_fetch_metadata', String(autoFetchMetadata));
     if (onWorkspaceNameChange) {
       onWorkspaceNameChange(cleanWorkspace);
     }
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2500);
-  };
-
-  const handleAddDomain = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newDomain.trim()) return;
-    const clean = newDomain.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-
-    setCustomDomains((prev) => [
-      ...prev,
-      {
-        id: Date.now().toString(),
-        domain: clean,
-        status: 'pending_verification',
-        cname_target: 'cname.zelnk.app',
-        isPrimary: false,
-      },
-    ]);
-    setNewDomain('');
-  };
-
-  const handleVerifyDomain = (id: string) => {
-    setVerifyingDomain(id);
-    setTimeout(() => {
-      setCustomDomains((prev) =>
-        prev.map((d) => (d.id === id ? { ...d, status: 'active' } : d))
-      );
-      setVerifyingDomain(null);
-    }, 1500);
-  };
-
-  const handleCopyApiKey = () => {
-    navigator.clipboard.writeText(apiKey);
-    setCopiedKey(true);
-    setTimeout(() => setCopiedKey(false), 2000);
   };
 
   return (
@@ -515,105 +461,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
           ) : (
-            /* Active Domain Manager for Pro / Admin */
+            /* Honest Domain Status & Roadmap Notice for Pro / Admin */
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 flex-1">
               <div className="bg-surface-container-lowest p-6 rounded-2xl border border-outline-variant/30 shadow-sm space-y-4 flex flex-col">
-                <div className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary text-[20px]">domain_add</span>
-                  <h3 className="text-sm font-semibold text-on-surface">Connect Custom Domain</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="material-symbols-outlined text-primary text-[20px]">domain</span>
+                    <h3 className="text-sm font-semibold text-on-surface">Custom Branded Domains</h3>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 font-code uppercase">
+                    DNS Provisioning Planned
+                  </span>
                 </div>
-                <p className="text-xs text-on-surface-variant">
-                  Add and configure custom routing domains for your workspace short links.
+                <p className="text-xs text-on-surface-variant leading-relaxed">
+                  Automated server-side DNS TXT/CNAME verification and multi-tenant SSL routing are scheduled for an upcoming release. Right now all short routes serve from your primary configured host.
                 </p>
 
-                <form onSubmit={handleAddDomain} className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="e.g. go.yourcompany.com"
-                    value={newDomain}
-                    onChange={(e) => setNewDomain(e.target.value)}
-                    className="flex-1 bg-surface-container-low border border-outline-variant/30 rounded-xl px-3 py-2 text-xs font-code outline-none focus:border-primary text-on-surface"
-                  />
-                  <button
-                    type="submit"
-                    className="px-4 py-2 rounded-xl bg-primary hover:bg-primary-container text-on-primary font-semibold text-xs transition shadow-sm flex items-center gap-1 shrink-0"
-                  >
-                    <span className="material-symbols-outlined text-[16px]">add</span>
-                    <span>Add Domain</span>
-                  </button>
-                </form>
-
-                {/* DNS Instructions */}
-                <div className="mt-4 p-4 rounded-xl bg-surface-container-low border border-outline-variant/20 space-y-2 flex-1 flex flex-col justify-end">
-                  <p className="text-xs font-semibold text-on-surface">DNS Setup Instructions</p>
-                  <div className="space-y-1.5 text-[11px] text-on-surface-variant">
-                    <p>1. Open your DNS provider (Cloudflare, GoDaddy, Namecheap, etc.)</p>
-                    <p>2. Add a <span className="font-code text-primary font-bold">CNAME</span> record pointing to:</p>
-                    <div className="p-2 bg-surface-container rounded-lg font-code text-on-surface border border-outline-variant/20">
-                      cname.zelnk.app
-                    </div>
-                    <p>3. Click "Verify DNS" after DNS records propagate (~15-30m)</p>
+                <div className="mt-2 p-4 rounded-xl bg-surface-container-low border border-outline-variant/20 space-y-2">
+                  <p className="text-xs font-semibold text-on-surface">Active Platform Host</p>
+                  <div className="p-2.5 bg-surface-container rounded-lg font-code text-xs text-primary font-bold border border-outline-variant/20 flex items-center justify-between">
+                    <span>{platformHost}</span>
+                    <span className="text-[10px] text-tertiary">● Primary Engine</span>
                   </div>
                 </div>
               </div>
 
-              {/* Configured Domains List */}
-              <div className="bg-surface-container-lowest rounded-2xl border border-outline-variant/30 shadow-sm overflow-hidden flex flex-col">
-                <div className="p-4 border-b border-outline-variant/20 bg-surface-container-low/50 flex items-center gap-2">
-                  <span className="material-symbols-outlined text-on-surface-variant text-[18px]">dns</span>
-                  <h4 className="text-xs font-semibold text-on-surface">Configured Routing Domains</h4>
-                  <span className="ml-auto px-2 py-0.5 rounded-full text-[10px] font-bold bg-primary/10 text-primary font-code">
-                    {customDomains.length} active
-                  </span>
-                </div>
-                <div className="divide-y divide-outline-variant/20">
-                  {customDomains.map((d) => (
-                    <div key={d.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-code text-xs font-bold text-on-surface">{d.domain}</span>
-                          {d.isPrimary && (
-                            <span className="px-2 py-0.5 rounded text-[10px] bg-primary/10 text-primary font-bold font-code">
-                              Default Primary
-                            </span>
-                          )}
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold font-code ${
-                              d.status === 'active'
-                                ? 'bg-tertiary-container/20 text-tertiary'
-                                : 'bg-amber-500/10 text-amber-600'
-                            }`}
-                          >
-                            {d.status === 'active' ? '● Active' : '◌ Pending DNS'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-on-surface-variant font-code mt-1">
-                          CNAME Target: <span className="text-primary">{d.cname_target}</span>
-                        </p>
-                      </div>
-
-                      {d.status !== 'active' && (
-                        <button
-                          onClick={() => handleVerifyDomain(d.id)}
-                          disabled={verifyingDomain === d.id}
-                          className="px-3 py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container text-xs font-medium text-on-surface transition flex items-center gap-1.5 border border-outline-variant/30"
-                        >
-                          {verifyingDomain === d.id ? (
-                            <>
-                              <div className="w-3.5 h-3.5 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-                              <span>Checking...</span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="material-symbols-outlined text-[15px]">refresh</span>
-                              <span>Verify DNS</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
+              <div className="bg-surface-container-lowest p-6 rounded-2xl border border-outline-variant/30 shadow-sm space-y-3 flex flex-col justify-center">
+                <p className="text-xs font-semibold text-on-surface">Required for Production Custom Domains</p>
+                <ul className="space-y-2 text-xs text-on-surface-variant list-disc pl-4">
+                  <li>Real DNS CNAME &amp; TXT ownership check on the backend</li>
+                  <li>Reverse-proxy TLS certificate issuance (Cloudflare / Caddy / Render)</li>
+                  <li>Host-header scoped short code resolution</li>
+                </ul>
               </div>
             </div>
           )}
@@ -643,11 +522,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-left max-w-md w-full pt-2">
                 <div className="flex items-center gap-2 p-2.5 rounded-lg bg-surface-container-low border border-outline-variant/20">
                   <span className="material-symbols-outlined text-primary text-[16px]">bolt</span>
-                  <span className="text-on-surface">100 req/min API Quota</span>
+                  <span className="text-on-surface">Rate-Limited REST API</span>
                 </div>
                 <div className="flex items-center gap-2 p-2.5 rounded-lg bg-surface-container-low border border-outline-variant/20">
                   <span className="material-symbols-outlined text-primary text-[16px]">code</span>
-                  <span className="text-on-surface">cURL &amp; Python SDK</span>
+                  <span className="text-on-surface">JWT Bearer Auth</span>
                 </div>
               </div>
 
@@ -673,35 +552,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             /* Active Developer API Interface for Pro / Admin */
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 flex-1">
               <div className="bg-surface-container-lowest p-6 rounded-2xl border border-outline-variant/30 shadow-sm space-y-4 flex flex-col">
-                <div className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-primary text-[20px]">key</span>
-                  <h3 className="text-sm font-semibold text-on-surface">REST API Secret Token</h3>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="material-symbols-outlined text-primary text-[20px]">key</span>
+                    <h3 className="text-sm font-semibold text-on-surface">REST API Authentication</h3>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-primary/10 text-primary font-code">
+                    JWT Bearer
+                  </span>
                 </div>
-                <p className="text-xs text-on-surface-variant">
-                  Use this Bearer token to authenticate API calls from external applications and scripts.
+                <p className="text-xs text-on-surface-variant leading-relaxed">
+                  Authenticate external scripts by obtaining a short-lived Bearer JWT via{' '}
+                  <code className="font-code text-primary">POST /api/auth/login</code> and refreshing via{' '}
+                  <code className="font-code text-primary">POST /api/auth/refresh</code>. Scoped long-lived API keys are on the roadmap.
                 </p>
 
-                <div className="flex items-center gap-2 p-3 bg-surface-container-low rounded-xl border border-outline-variant/30">
-                  <span className="font-code text-xs font-bold text-on-surface flex-1 truncate">
-                    {apiKey}
-                  </span>
-                  <button
-                    onClick={handleCopyApiKey}
-                    className="px-3 py-1.5 rounded-lg bg-surface-container-lowest hover:bg-surface-container text-xs font-medium text-on-surface border border-outline-variant/30 flex items-center gap-1 shadow-sm transition shrink-0"
-                  >
-                    <span className="material-symbols-outlined text-[14px]">
-                      {copiedKey ? 'check' : 'content_copy'}
-                    </span>
-                    <span>{copiedKey ? 'Copied!' : 'Copy Key'}</span>
-                  </button>
-                </div>
-
                 <div className="space-y-2 pt-2">
-                  <p className="text-xs font-semibold text-on-surface">API Rate Limits</p>
+                  <p className="text-xs font-semibold text-on-surface">Configured Endpoint Rate Limits</p>
                   {[
-                    { label: 'Shorten URL (POST /api/urls)', limit: '100 req/min' },
-                    { label: 'Bulk Shorten (POST /api/urls/bulk)', limit: '10 req/min' },
-                    { label: 'Telemetry (GET /api/analytics/*)', limit: '30 req/min' },
+                    { label: 'Shorten URL (POST /api/urls)', limit: '30 req/min' },
+                    { label: 'Bulk Shorten (POST /api/urls/bulk)', limit: '5 req/min' },
+                    { label: 'Auth Login / Register', limit: '5 req/min' },
+                    { label: 'General API Quota', limit: '100 req/min' },
                   ].map((r) => (
                     <div key={r.label} className="flex justify-between text-[11px] py-1 border-b border-outline-variant/10 last:border-0">
                       <span className="text-on-surface-variant">{r.label}</span>
@@ -720,24 +592,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="space-y-3 flex flex-col flex-1">
                   <p className="text-[11px] text-on-surface-variant font-semibold uppercase tracking-wider">
-                    Create Custom Short Link
+                    1. Obtain Access Token
                   </p>
                   <pre className="p-3.5 rounded-xl bg-surface-container-low font-code text-xs text-on-surface overflow-x-auto border border-outline-variant/20 leading-relaxed">
-{`curl -X POST https://zelnk.onrender.com/api/urls \\
-  -H "Authorization: Bearer ${apiKey}" \\
+{`curl -X POST ${apiBaseUrl}/api/auth/login \\
+  -H "Content-Type: application/json" \\
+  -d '{"email":"you@example.com","password":"YourPassword123"}'`}
+                  </pre>
+
+                  <p className="text-[11px] text-on-surface-variant font-semibold uppercase tracking-wider pt-1">
+                    2. Create Custom Short Link
+                  </p>
+                  <pre className="p-3.5 rounded-xl bg-surface-container-low font-code text-xs text-on-surface overflow-x-auto border border-outline-variant/20 leading-relaxed">
+{`curl -X POST ${apiBaseUrl}/api/urls \\
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "original_url": "https://github.com/my-project",
     "custom_alias": "release-v2"
   }'`}
-                  </pre>
-
-                  <p className="text-[11px] text-on-surface-variant font-semibold uppercase tracking-wider pt-2">
-                    Retrieve Link Analytics
-                  </p>
-                  <pre className="p-3.5 rounded-xl bg-surface-container-low font-code text-xs text-on-surface overflow-x-auto border border-outline-variant/20 leading-relaxed">
-{`curl https://zelnk.onrender.com/api/analytics/overview \\
-  -H "Authorization: Bearer ${apiKey}"`}
                   </pre>
                 </div>
               </div>

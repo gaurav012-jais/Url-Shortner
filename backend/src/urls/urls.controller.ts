@@ -12,6 +12,7 @@ import {
   HttpStatus,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { UrlsService } from './urls.service';
 import { CreateUrlDto } from './dto/create-url.dto';
 import { BulkCreateUrlDto } from './dto/bulk-create-url.dto';
@@ -26,6 +27,7 @@ import { User } from '../users/entities/user.entity';
 export class UrlsController {
   constructor(private readonly urlsService: UrlsService) {}
 
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Post()
   @HttpCode(HttpStatus.CREATED)
   async create(
@@ -36,6 +38,7 @@ export class UrlsController {
     return this.urlsService.create(createUrlDto, user?.id, guestId);
   }
 
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
   @Post('bulk')
   @HttpCode(HttpStatus.CREATED)
   async createBulk(
@@ -58,11 +61,13 @@ export class UrlsController {
     return this.urlsService.findAll(pageNum, limitNum, user?.id, user?.role, guestId);
   }
 
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Get('preview/:code')
   async getPreview(@Param('code') code: string): Promise<UrlResponseDto> {
     return this.urlsService.getPreview(code);
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('claim-guest')
   @UseGuards(JwtAuthGuard)
   async claimGuest(

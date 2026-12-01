@@ -19,24 +19,38 @@ import {
 } from '../types';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'https://zelnk.onrender.com';
+const SIGNED_GUEST_ID_REGEX = /^guest_[a-f0-9]{20}_[a-f0-9]{24}$/;
 
-export function getOrCreateGuestId(): string {
-  let gid = localStorage.getItem('linkflow_guest_id');
-  if (!gid) {
-    let rand = '';
-    if (typeof crypto !== 'undefined' && crypto.randomUUID) {
-      rand = crypto.randomUUID();
-    } else if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-      const arr = new Uint8Array(16);
-      crypto.getRandomValues(arr);
-      rand = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
-    } else {
-      rand = Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
-    }
-    gid = `guest_${rand}`;
-    localStorage.setItem('linkflow_guest_id', gid);
+let guestSessionPromise: Promise<string | null> | null = null;
+let refreshSessionPromise: Promise<string | null> | null = null;
+
+export async function ensureSignedGuestId(): Promise<string | null> {
+  const existing = localStorage.getItem('linkflow_guest_id');
+  if (existing && SIGNED_GUEST_ID_REGEX.test(existing)) {
+    return existing;
   }
-  return gid;
+  if (existing) {
+    localStorage.removeItem('linkflow_guest_id');
+  }
+
+  if (!guestSessionPromise) {
+    guestSessionPromise = axios
+      .post<{ guestId: string }>(`${API_BASE_URL}/api/auth/guest-session`)
+      .then((res) => {
+        const gid = res.data?.guestId;
+        if (gid && SIGNED_GUEST_ID_REGEX.test(gid)) {
+          localStorage.setItem('linkflow_guest_id', gid);
+          return gid;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        guestSessionPromise = null;
+      });
+  }
+
+  return guestSessionPromise;
 }
 
 const apiClient = axios.create({
@@ -44,51 +58,64 @@ const apiClient = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  withCredentials: true,
 });
 
-// Request Interceptor: Attach Access Token & Persistent Guest ID
-apiClient.interceptors.request.use((config) => {
+// Request Interceptor: Attach Access Token or Verified Signed Guest ID
+apiClient.interceptors.request.use(async (config) => {
   const token = localStorage.getItem('linkflow_access_token');
   if (token && config.headers) {
     config.headers.Authorization = `Bearer ${token}`;
-  }
-
-  // Always attach unique Guest ID so unauthenticated requests remain isolated per device
-  const guestId = getOrCreateGuestId();
-  if (guestId && config.headers) {
-    config.headers['x-guest-id'] = guestId;
+  } else if (config.headers && !config.url?.includes('/auth/')) {
+    const guestId = await ensureSignedGuestId();
+    if (guestId) {
+      config.headers['x-guest-id'] = guestId;
+    }
   }
 
   return config;
 });
 
-// Response Interceptor: Handle 401 & Token Refresh
+// Response Interceptor: Handle 401 & Single-Flight Token Refresh
 apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
-    const originalRequest = error.config;
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    const originalRequest = error.config as any;
+    const isAuthRoute =
+      originalRequest?.url?.includes('/auth/login') ||
+      originalRequest?.url?.includes('/auth/register') ||
+      originalRequest?.url?.includes('/auth/refresh');
+
+    if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !isAuthRoute) {
       originalRequest._retry = true;
       const refreshToken = localStorage.getItem('linkflow_refresh_token');
 
       if (refreshToken) {
-        try {
-          const res = await axios.post<AuthResponse>(`${API_BASE_URL}/api/auth/refresh`, {
-            refreshToken,
-          });
+        if (!refreshSessionPromise) {
+          refreshSessionPromise = axios
+            .post<AuthResponse>(`${API_BASE_URL}/api/auth/refresh`, {
+              refreshToken,
+            })
+            .then((res) => {
+              localStorage.setItem('linkflow_access_token', res.data.accessToken);
+              localStorage.setItem('linkflow_refresh_token', res.data.refreshToken);
+              return res.data.accessToken;
+            })
+            .catch(() => {
+              localStorage.removeItem('linkflow_access_token');
+              localStorage.removeItem('linkflow_refresh_token');
+              localStorage.removeItem('linkflow_user');
+              window.dispatchEvent(new Event('auth_state_changed'));
+              return null;
+            })
+            .finally(() => {
+              refreshSessionPromise = null;
+            });
+        }
 
-          localStorage.setItem('linkflow_access_token', res.data.accessToken);
-          localStorage.setItem('linkflow_refresh_token', res.data.refreshToken);
-
-          originalRequest.headers.Authorization = `Bearer ${res.data.accessToken}`;
+        const newAccessToken = await refreshSessionPromise;
+        if (newAccessToken) {
+          originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
           return apiClient(originalRequest);
-        } catch {
-          // Invalidate stored tokens if refresh fails
-          localStorage.removeItem('linkflow_access_token');
-          localStorage.removeItem('linkflow_refresh_token');
-          localStorage.removeItem('linkflow_user');
-          window.dispatchEvent(new Event('auth_state_changed'));
         }
       }
     }
@@ -203,7 +230,10 @@ export const urlApi = {
 
   claimGuestLinks: async (): Promise<{ claimed: number }> => {
     const guestId = localStorage.getItem('linkflow_guest_id');
-    if (!guestId) return { claimed: 0 };
+    if (!guestId || !SIGNED_GUEST_ID_REGEX.test(guestId)) {
+      localStorage.removeItem('linkflow_guest_id');
+      return { claimed: 0 };
+    }
     try {
       const response = await apiClient.post<{ claimed: number }>('/urls/claim-guest', { guestId });
       localStorage.removeItem('linkflow_guest_id');
@@ -215,8 +245,10 @@ export const urlApi = {
 };
 
 export const analyticsApi = {
-  getOverview: async (): Promise<AnalyticsOverview> => {
-    const response = await apiClient.get<AnalyticsOverview>('/analytics/overview');
+  getOverview: async (range: '24h' | '7d' | '30d' = '7d'): Promise<AnalyticsOverview> => {
+    const response = await apiClient.get<AnalyticsOverview>('/analytics/overview', {
+      params: { range },
+    });
     return response.data;
   },
 

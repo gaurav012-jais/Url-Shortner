@@ -17,6 +17,7 @@ import { AuthGatewayView } from './components/AuthGatewayView';
 import { PullToRefresh } from './components/PullToRefresh';
 import { TopProgressBar } from './components/TopProgressBar';
 import { DeleteConfirmationModal } from './components/DeleteConfirmationModal';
+import { PreviewCardModal } from './components/PreviewCardModal';
 import { UrlItem, User } from './types';
 import { urlApi, authApi } from './services/api';
 
@@ -31,6 +32,9 @@ export const App: React.FC = () => {
   const [selectedQrUrl, setSelectedQrUrl] = useState<UrlItem | null>(null);
   const [selectedAnalyticsUrl, setSelectedAnalyticsUrl] = useState<UrlItem | null>(null);
   const [deleteConfirmUrl, setDeleteConfirmUrl] = useState<UrlItem | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<UrlItem | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [qrPage, setQrPage] = useState(1);
   const QR_PER_PAGE = 12;
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
@@ -56,6 +60,44 @@ export const App: React.FC = () => {
     } catch {}
   }, []);
 
+  // Support TinyURL-style /preview/:shortCode route redirected from /:shortCode+
+  useEffect(() => {
+    const match = window.location.pathname.match(/^\/preview\/([a-zA-Z0-9_-]+)\/?$/);
+    if (!match) return;
+    const code = match[1];
+    setPreviewLoading(true);
+    setPreviewError(null);
+    urlApi
+      .getPreview(code)
+      .then((item) => setPreviewUrl(item))
+      .catch((err: any) => {
+        setPreviewError(
+          err?.response?.data?.message || `Could not load preview for "/${code}".`,
+        );
+      })
+      .finally(() => setPreviewLoading(false));
+  }, []);
+
+  // Keep latest modal/navigation state in a ref so the native Android back listener registers once without stale closures
+  const backStateRef = useRef({
+    isAuthModalOpen,
+    selectedQrUrl,
+    selectedAnalyticsUrl,
+    deleteConfirmUrl,
+    previewActive: Boolean(previewUrl || previewLoading || previewError),
+    isMobileNavOpen,
+    activeTab,
+  });
+  backStateRef.current = {
+    isAuthModalOpen,
+    selectedQrUrl,
+    selectedAnalyticsUrl,
+    deleteConfirmUrl,
+    previewActive: Boolean(previewUrl || previewLoading || previewError),
+    isMobileNavOpen,
+    activeTab,
+  };
+
   // Native Android Hardware Back Button: Modals -> Root Tab -> Double Back to Exit
   useEffect(() => {
     let removeListener: (() => void) | null = null;
@@ -63,30 +105,37 @@ export const App: React.FC = () => {
     const setupBackHandler = async () => {
       try {
         const listener = await CapApp.addListener('backButton', () => {
+          const state = backStateRef.current;
           // 1. If any modal is open, dismiss it
-          if (isAuthModalOpen) {
+          if (state.previewActive) {
+            setPreviewUrl(null);
+            setPreviewError(null);
+            setPreviewLoading(false);
+            return;
+          }
+          if (state.isAuthModalOpen) {
             setIsAuthModalOpen(false);
             return;
           }
-          if (selectedQrUrl) {
+          if (state.selectedQrUrl) {
             setSelectedQrUrl(null);
             return;
           }
-          if (selectedAnalyticsUrl) {
+          if (state.selectedAnalyticsUrl) {
             setSelectedAnalyticsUrl(null);
             return;
           }
-          if (deleteConfirmUrl) {
+          if (state.deleteConfirmUrl) {
             setDeleteConfirmUrl(null);
             return;
           }
-          if (isMobileNavOpen) {
+          if (state.isMobileNavOpen) {
             setIsMobileNavOpen(false);
             return;
           }
 
           // 2. If user is in a secondary view, navigate back to overview
-          if (activeTab !== 'overview' && activeTab !== 'landing') {
+          if (state.activeTab !== 'overview' && state.activeTab !== 'landing') {
             setActiveTab('overview');
             return;
           }
@@ -115,13 +164,7 @@ export const App: React.FC = () => {
     return () => {
       if (removeListener) removeListener();
     };
-  }, [
-    isAuthModalOpen,
-    selectedQrUrl,
-    selectedAnalyticsUrl,
-    isMobileNavOpen,
-    activeTab,
-  ]);
+  }, []);
 
   const handlePullRefresh = async () => {
     await fetchUrls(true);
@@ -162,12 +205,12 @@ export const App: React.FC = () => {
     };
     window.addEventListener('focus', handleWindowFocus);
 
-    // Real-Time Clicks: Smooth background polling every 3 seconds while active
+    // Real-Time Clicks: Gentle background polling every 30 seconds while tab is visible
     const livePollingTimer = setInterval(() => {
       if (!document.hidden) {
         fetchUrls(true);
       }
-    }, 3000);
+    }, 30000);
 
     return () => {
       window.removeEventListener('auth_state_changed', handleAuthChange);
@@ -222,24 +265,41 @@ export const App: React.FC = () => {
     setUrls([]);
   };
 
+  const closePreviewModal = () => {
+    setPreviewUrl(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+    if (window.location.pathname.startsWith('/preview/')) {
+      window.history.replaceState({}, '', '/');
+    }
+  };
+
   // --- Starting Screen: Auth Gateway (Sign In / Register / Guest Mode) ---
   if (!currentUser && !isGuestSession) {
     return (
-      <AuthGatewayView
-        onSuccess={(user) => {
-          setCurrentUser(user);
-          setIsGuestSession(false);
-          setActiveTab(user.role === 'admin' ? 'overview' : 'create-link');
-          localStorage.removeItem('linkflow_is_guest');
-          fetchUrls();
-        }}
-        onContinueAsGuest={() => {
-          setIsGuestSession(true);
-          setActiveTab('create-link');
-          localStorage.setItem('linkflow_is_guest', 'true');
-          fetchUrls();
-        }}
-      />
+      <>
+        <AuthGatewayView
+          onSuccess={(user) => {
+            setCurrentUser(user);
+            setIsGuestSession(false);
+            setActiveTab(user.role === 'admin' ? 'overview' : 'create-link');
+            localStorage.removeItem('linkflow_is_guest');
+            fetchUrls();
+          }}
+          onContinueAsGuest={() => {
+            setIsGuestSession(true);
+            setActiveTab('create-link');
+            localStorage.setItem('linkflow_is_guest', 'true');
+            fetchUrls();
+          }}
+        />
+        <PreviewCardModal
+          url={previewUrl}
+          loading={previewLoading}
+          error={previewError}
+          onClose={closePreviewModal}
+        />
+      </>
     );
   }
 
@@ -589,6 +649,14 @@ export const App: React.FC = () => {
         url={deleteConfirmUrl}
         onClose={() => setDeleteConfirmUrl(null)}
         onConfirm={handleConfirmDelete}
+      />
+
+      {/* Link Preview Modal (for /preview/:code) */}
+      <PreviewCardModal
+        url={previewUrl}
+        loading={previewLoading}
+        error={previewError}
+        onClose={closePreviewModal}
       />
 
       {/* Auth Modal (Sign In / Register) */}

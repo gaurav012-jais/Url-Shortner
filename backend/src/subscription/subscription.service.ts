@@ -1,10 +1,11 @@
 import { Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, IsNull, Not } from 'typeorm';
-import { User, SubscriptionPlan, UserRole } from '../users/entities/user.entity';
+import { User, UserRole } from '../users/entities/user.entity';
 import { Url } from '../urls/entities/url.entity';
 import { SystemSetting } from '../admin/entities/system-setting.entity';
 import { UpgradePlanDto } from './dto/upgrade-plan.dto';
+import { getEffectivePlan } from '../users/utils/plan.util';
 
 export interface PlanFeature {
   id: 'free' | 'pro' | 'enterprise';
@@ -157,18 +158,15 @@ export class SubscriptionService {
     const totalClicks = parseInt(clicksSumResult?.totalClicks || '0', 10);
 
     const plansData = await this.getPlans();
-    const currentPlanId = (user.plan || 'free') as 'free' | 'pro' | 'enterprise';
+    const isExpired = Boolean(
+      user.plan_expires_at && new Date() > new Date(user.plan_expires_at),
+    );
+    const currentPlanId = getEffectivePlan(user);
     const currentPlan =
       plansData.plans.find((p) => p.id === currentPlanId) || plansData.plans[0];
 
-    // Check if subscription has expired
-    let isExpired = false;
-    if (user.plan_expires_at && new Date() > new Date(user.plan_expires_at)) {
-      isExpired = true;
-    }
-
     return {
-      plan: user.plan || 'free',
+      plan: currentPlanId,
       plan_expires_at: user.plan_expires_at,
       is_active: user.is_active,
       is_admin: user.role === UserRole.ADMIN,

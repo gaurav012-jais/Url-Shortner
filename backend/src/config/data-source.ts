@@ -5,14 +5,19 @@ import { User } from '../users/entities/user.entity';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { Click } from '../analytics/entities/click.entity';
 import { SystemSetting } from '../admin/entities/system-setting.entity';
+import { resolveDbSslConfig } from './db-ssl.util';
 
 dotenv.config();
 
 const isProduction = process.env.NODE_ENV === 'production';
 const databaseUrl = process.env.DATABASE_URL || process.env.DB_URL;
-const dbSsl = process.env.DB_SSL;
-const isCloudDb = databaseUrl && (databaseUrl.includes('supabase.co') || databaseUrl.includes('neon.tech') || databaseUrl.includes('pooler'));
-const useSsl = dbSsl === 'true' || isCloudDb || (isProduction && dbSsl !== 'false');
+const sslConfig = resolveDbSslConfig({
+  isProduction,
+  databaseUrl,
+  dbSsl: process.env.DB_SSL,
+  dbSslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED,
+  dbSslCa: process.env.DB_SSL_CA,
+});
 
 export const AppDataSource = new DataSource(
   databaseUrl
@@ -21,7 +26,7 @@ export const AppDataSource = new DataSource(
         url: databaseUrl,
         entities: [Url, User, RefreshToken, Click, SystemSetting],
         migrations: [__dirname + '/../migrations/*{.ts,.js}'],
-        ssl: useSsl ? { rejectUnauthorized: false } : false,
+        ssl: sslConfig,
       }
     : {
         type: 'postgres',
@@ -32,7 +37,7 @@ export const AppDataSource = new DataSource(
         database: process.env.DB_NAME || 'url_shortener',
         entities: [Url, User, RefreshToken, Click, SystemSetting],
         migrations: [__dirname + '/../migrations/*{.ts,.js}'],
-        ssl: useSsl ? { rejectUnauthorized: false } : false,
+        ssl: sslConfig,
       },
 );
 

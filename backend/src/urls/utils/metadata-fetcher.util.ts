@@ -1,121 +1,218 @@
 import { lookup } from 'dns/promises';
+import * as http from 'http';
+import * as https from 'https';
+import * as net from 'net';
 
 /**
  * Checks if an IP address belongs to private, loopback, link-local, carrier-grade NAT,
- * multicast, or reserved internal ranges.
+ * multicast, NAT64, or reserved internal ranges.
  */
-function isPrivateIp(ip: string): boolean {
-  let cleanIp = ip.toLowerCase();
-  // Strip IPv4-mapped IPv6 prefix (e.g. ::ffff:127.0.0.1)
+export function isPrivateIp(ip: string): boolean {
+  let cleanIp = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+
+  // Strip zone index if present (e.g. fe80::1%eth0)
+  const zoneIdx = cleanIp.indexOf('%');
+  if (zoneIdx !== -1) {
+    cleanIp = cleanIp.slice(0, zoneIdx);
+  }
+
+  // Handle IPv4-mapped IPv6 dotted (::ffff:127.0.0.1) or full hex (0:0:0:0:0:ffff:7f00:1 / ::ffff:7f00:1)
   if (cleanIp.startsWith('::ffff:')) {
-    cleanIp = cleanIp.substring(7);
+    const tail = cleanIp.substring(7);
+    if (net.isIPv4(tail)) {
+      cleanIp = tail;
+    } else {
+      const hexParts = tail.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+          cleanIp = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+      }
+    }
   }
 
   // IPv4 Checks
   const ipv4Match = cleanIp.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (a === 0) return true; // Current network
+    const parts = ipv4Match.slice(1).map(Number);
+    if (parts.some((n) => n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // Current network 0.0.0.0/8
     if (a === 10) return true; // Private 10.0.0.0/8
     if (a === 127) return true; // Loopback 127.0.0.0/8
-    if (a === 169 && b === 254) return true; // Link-local / Cloud metadata (169.254.0.0/16)
+    if (a === 169 && b === 254) return true; // Link-local / Cloud metadata 169.254.0.0/16
     if (a === 172 && b >= 16 && b <= 31) return true; // Private 172.16.0.0/12
     if (a === 192 && b === 168) return true; // Private 192.168.0.0/16
     if (a === 100 && b >= 64 && b <= 127) return true; // Carrier-grade NAT 100.64.0.0/10
-    if (a >= 224) return true; // Multicast & Reserved (224.0.0.0/4, 240.0.0.0/4)
+    if (a >= 224) return true; // Multicast & Reserved
     return false;
   }
 
   // IPv6 Checks
-  if (cleanIp === '::1' || cleanIp === '::') return true;
-  if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) return true; // Unique Local Address fc00::/7
-  if (
-    cleanIp.startsWith('fe8') ||
-    cleanIp.startsWith('fe9') ||
-    cleanIp.startsWith('fea') ||
-    cleanIp.startsWith('feb')
-  ) {
-    return true; // Link-local fe80::/10
+  if (net.isIPv6(cleanIp)) {
+    if (cleanIp === '::1' || cleanIp === '::' || cleanIp === '0:0:0:0:0:0:0:1') return true;
+    if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) return true; // Unique Local Address fc00::/7
+    if (/^fe[89ab]/.test(cleanIp)) return true; // Link-local fe80::/10
+    if (cleanIp.startsWith('ff')) return true; // Multicast ff00::/8
+    if (cleanIp.startsWith('64:ff9b:') || cleanIp.startsWith('::ffff:')) return true; // NAT64 / mapped
+    return false;
   }
 
   return false;
 }
 
-/**
- * Deep SSRF verification: Resolves DNS and inspects every resolved IP against private networks.
- * Also catches alternative encodings, decimal IPs, and local domain suffixes.
- */
-async function isSafeUrl(urlStr: string): Promise<boolean> {
-  try {
-    const parsed = new URL(urlStr);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'metadata',
+  'metadata.google.internal',
+  'instance-data',
+]);
 
-    const hostname = parsed.hostname.toLowerCase();
-
-    // Block obvious local names and cloud metadata domains
-    const blockedHostnames = [
-      'localhost',
-      'metadata',
-      'metadata.google.internal',
-      'instance-data',
-    ];
-    if (
-      blockedHostnames.includes(hostname) ||
-      hostname.endsWith('.local') ||
-      hostname.endsWith('.internal') ||
-      hostname.endsWith('.onion')
-    ) {
-      return false;
-    }
-
-    // Direct IP format check in hostname
-    if (isPrivateIp(hostname)) {
-      return false;
-    }
-
-    // Resolve DNS: verify that EVERY IP the domain maps to is public
-    const addresses = await lookup(hostname, { all: true });
-    if (!addresses || addresses.length === 0) return false;
-
-    for (const record of addresses) {
-      if (isPrivateIp(record.address)) {
-        return false;
-      }
-    }
-
+export function isBlockedHostname(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return true;
+  if (BLOCKED_HOSTNAMES.has(clean)) return true;
+  if (
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.localhost') ||
+    clean.endsWith('.onion')
+  ) {
     return true;
-  } catch {
-    return false;
   }
+  return isPrivateIp(clean);
+}
+
+interface ResolvedTarget {
+  address: string;
+  family: 4 | 6;
 }
 
 /**
- * Streams up to maxBytes (default 256KB) from the response body to prevent OOM memory exhaustion.
+ * Resolves DNS once and ensures EVERY returned IP is public, returning a pinned IP
+ * to prevent DNS rebinding (TOCTOU) between validation and socket connect.
  */
-async function readLimitedText(response: Response, maxBytes = 256 * 1024): Promise<string> {
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let result = '';
-  let bytesRead = 0;
-
+async function resolveAndValidateUrl(urlStr: string): Promise<ResolvedTarget | null> {
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        bytesRead += value.byteLength;
-        result += decoder.decode(value, { stream: true });
-        if (bytesRead >= maxBytes) {
-          await reader.cancel();
-          break;
-        }
+    const parsed = new URL(urlStr);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+
+    const cleanHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (isBlockedHostname(cleanHost)) return null;
+
+    const ipFamily = net.isIP(cleanHost);
+    if (ipFamily === 4 || ipFamily === 6) {
+      if (isPrivateIp(cleanHost)) return null;
+      return { address: cleanHost, family: ipFamily };
+    }
+
+    const addresses = await lookup(cleanHost, { all: true });
+    if (!addresses || addresses.length === 0) return null;
+
+    for (const record of addresses) {
+      if (isPrivateIp(record.address)) {
+        return null;
       }
     }
+
+    const first = addresses[0];
+    return {
+      address: first.address,
+      family: first.family === 6 ? 6 : 4,
+    };
   } catch {
-    // Return what has been decoded so far
+    return null;
   }
-  return result;
+}
+
+interface PinnedFetchResult {
+  status: number;
+  location?: string;
+  body: string;
+}
+
+/**
+ * Performs an HTTP(S) GET pinned to the already-verified IP address with strict timeout and byte cap.
+ */
+function fetchWithPinnedIp(
+  urlStr: string,
+  pinned: ResolvedTarget,
+  maxBytes = 256 * 1024,
+  timeoutMs = 2500,
+): Promise<PinnedFetchResult> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const transport = parsed.protocol === 'https:' ? https : http;
+
+    const req = transport.request(
+      parsed,
+      {
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        lookup: (_hostname, _options, callback) => {
+          callback(null, pinned.address, pinned.family);
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const locationHeader = res.headers.location;
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          res.resume();
+          resolve({ status, location, body: '' });
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          res.resume();
+          resolve({ status, body: '' });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let bytesRead = 0;
+
+        res.on('data', (chunk: Buffer) => {
+          bytesRead += chunk.length;
+          if (bytesRead <= maxBytes) {
+            chunks.push(chunk);
+          } else {
+            const overflow = bytesRead - maxBytes;
+            const sliceLen = chunk.length - overflow;
+            if (sliceLen > 0) chunks.push(chunk.subarray(0, sliceLen));
+            res.destroy();
+          }
+        });
+
+        res.on('end', () => {
+          resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+        });
+
+        res.on('close', () => {
+          resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+        });
+
+        res.on('error', () => {
+          resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Metadata fetch timeout'));
+    });
+
+    req.on('error', (err) => reject(err));
+    req.end();
+  });
 }
 
 export async function fetchUrlMetadata(
@@ -127,42 +224,25 @@ export async function fetchUrlMetadata(
 
   try {
     while (hops <= maxHops) {
-      // SSRF guard: resolve DNS and check IP for every hop
-      const safe = await isSafeUrl(currentUrl);
-      if (!safe) {
+      const pinned = await resolveAndValidateUrl(currentUrl);
+      if (!pinned) {
         return { title: null, favicon: null };
       }
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
+      const response = await fetchWithPinnedIp(currentUrl, pinned, 256 * 1024, 2500);
 
-      const response = await fetch(currentUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml',
-        },
-        redirect: 'manual', // Never follow redirects blindly without SSRF validation
-      });
-
-      clearTimeout(timeout);
-
-      // Handle HTTP redirects securely
       if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location');
-        if (!location) break;
-        currentUrl = new URL(location, currentUrl).toString();
+        if (!response.location) break;
+        currentUrl = new URL(response.location, currentUrl).toString();
         hops++;
         continue;
       }
 
-      if (!response.ok) {
+      if (response.status < 200 || response.status >= 300) {
         return { title: null, favicon: null };
       }
 
-      // Stream text with a 256KB cap to prevent Out-Of-Memory (OOM) attacks
-      const html = await readLimitedText(response, 256 * 1024);
+      const html = response.body;
 
       // Extract title
       let title: string | null = null;
@@ -171,7 +251,7 @@ export async function fetchUrlMetadata(
         title = titleMatch[1].trim().substring(0, 255);
       }
 
-      // Extract favicon
+      // Extract favicon (strictly HTTP/HTTPS only — blocks javascript:/data: XSS payloads)
       let favicon: string | null = null;
       const faviconMatch =
         html.match(/<link[^>]*rel=["'](?:shortcut )?icon["'][^>]*href=["']([^"']+)["']/i) ||
@@ -180,7 +260,10 @@ export async function fetchUrlMetadata(
       if (faviconMatch && faviconMatch[1]) {
         const iconPath = faviconMatch[1].trim();
         try {
-          favicon = new URL(iconPath, currentUrl).toString();
+          const parsedIcon = new URL(iconPath, currentUrl);
+          if (['http:', 'https:'].includes(parsedIcon.protocol)) {
+            favicon = parsedIcon.toString();
+          }
         } catch {
           favicon = null;
         }
@@ -198,13 +281,15 @@ export async function fetchUrlMetadata(
 
     return { title: null, favicon: null };
   } catch {
-    // If metadata fetch times out or fails, fail gracefully without blocking shortener
     try {
       const parsed = new URL(targetUrl);
-      return {
-        title: parsed.hostname,
-        favicon: `${parsed.origin}/favicon.ico`,
-      };
+      if (!isBlockedHostname(parsed.hostname)) {
+        return {
+          title: parsed.hostname,
+          favicon: `${parsed.origin}/favicon.ico`,
+        };
+      }
+      return { title: null, favicon: null };
     } catch {
       return { title: null, favicon: null };
     }

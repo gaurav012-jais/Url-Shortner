@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { User } from '../types';
 import { ZeLnkLogo } from './ZeLnkLogo';
 
@@ -29,6 +29,21 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [showDropdown, setShowDropdown] = useState(false);
   const [showGuestDropdown, setShowGuestDropdown] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
+        searchInputRef.current?.blur();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   return (
     <header className="fixed top-0 left-0 lg:left-64 right-0 h-14 bg-surface-container-lowest/90 backdrop-blur-xl border-b border-outline-variant/30 z-30 flex items-center justify-between px-3 sm:px-6">
@@ -55,6 +70,7 @@ export const Header: React.FC<HeaderProps> = ({
             search
           </span>
           <input
+            ref={searchInputRef}
             type="text"
             placeholder="Search links, aliases... (⌘K)"
             value={searchQuery}
@@ -233,7 +249,7 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
         ) : (
-          /* Case B: Guest Account Badge in Top Corner (As requested: "bass top corner pe likh dena guest account h") */
+          /* Guest Account Badge in Top Corner */
           <div className="relative">
             <button
               type="button"

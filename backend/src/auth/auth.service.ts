@@ -4,12 +4,16 @@ import {
   UnauthorizedException,
   NotFoundException,
   BadRequestException,
+  Logger,
+  OnModuleInit,
+  OnModuleDestroy,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, LessThan } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { User, UserRole } from '../users/entities/user.entity';
 import { RefreshToken } from './entities/refresh-token.entity';
 import { RegisterDto } from './dto/register.dto';
@@ -17,9 +21,13 @@ import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { JwtPayload } from './strategies/jwt.strategy';
 import { uploadToCloudinary, configureCloudinary } from '../users/utils/cloudinary.util';
+import { issueSignedGuestId } from './utils/guest-session.util';
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(AuthService.name);
+  private cleanupTimer: NodeJS.Timeout | null = null;
+
   constructor(
     @InjectRepository(User)
     private readonly usersRepository: Repository<User>,
@@ -35,6 +43,70 @@ export class AuthService {
     if (cloudName && apiKey && apiSecret) {
       configureCloudinary(cloudName, apiKey, apiSecret);
     }
+  }
+
+  onModuleInit() {
+    this.cleanupTimer = setInterval(() => {
+      this.cleanupExpiredTokens().catch(() => {});
+    }, 6 * 60 * 60 * 1000);
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+    }
+  }
+
+  private async cleanupExpiredTokens(): Promise<void> {
+    if (typeof this.refreshTokensRepository.delete !== 'function') return;
+    try {
+      await this.refreshTokensRepository.delete({
+        expires_at: LessThan(new Date()),
+      });
+    } catch {
+      // Non-fatal cleanup error
+    }
+  }
+
+  private hashRefreshToken(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  private tokensMatch(rawToken: string, storedHash: string): boolean {
+    if (!storedHash || storedHash.startsWith('$2')) {
+      return false;
+    }
+    const candidateHash = this.hashRefreshToken(rawToken);
+    const a = Buffer.from(candidateHash, 'utf8');
+    const b = Buffer.from(storedHash, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  private isValidImageMagicBytes(buffer: Buffer, mimetype: string): boolean {
+    if (!buffer || buffer.length < 12) return false;
+    switch (mimetype) {
+      case 'image/jpeg':
+        return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+      case 'image/png':
+        return buffer
+          .subarray(0, 8)
+          .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      case 'image/gif': {
+        const header = buffer.subarray(0, 6).toString('ascii');
+        return header === 'GIF87a' || header === 'GIF89a';
+      }
+      case 'image/webp':
+        return (
+          buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+          buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+        );
+      default:
+        return false;
+    }
+  }
+
+  issueGuestSession(): { guestId: string } {
+    return { guestId: issueSignedGuestId(this.configService) };
   }
 
   async register(registerDto: RegisterDto) {
@@ -125,14 +197,9 @@ export class AuthService {
         where: { user_id: user.id, is_revoked: false },
       });
 
-      let matchedTokenRecord: RefreshToken | null = null;
-      for (const record of storedTokens) {
-        const matches = await bcrypt.compare(refreshToken, record.token_hash);
-        if (matches) {
-          matchedTokenRecord = record;
-          break;
-        }
-      }
+      const matchedTokenRecord =
+        storedTokens.find((record) => this.tokensMatch(refreshToken, record.token_hash)) ||
+        null;
 
       if (!matchedTokenRecord || new Date() > matchedTokenRecord.expires_at) {
         // Potential token reuse attack: revoke all tokens for this user
@@ -143,9 +210,12 @@ export class AuthService {
         throw new UnauthorizedException('Invalid, expired or reused refresh token.');
       }
 
-      // Revoke the old token (Token Rotation)
+      // Revoke the old token (Single-Use Token Rotation)
       matchedTokenRecord.is_revoked = true;
       await this.refreshTokensRepository.save(matchedTokenRecord);
+
+      // Prune expired tokens for this user asynchronously
+      this.cleanupExpiredTokens().catch(() => {});
 
       // Generate new token pair
       const newTokens = await this.generateTokens(user);
@@ -180,10 +250,15 @@ export class AuthService {
   }
 
   private async generateTokens(user: User) {
-    const payload: JwtPayload = {
+    const accessPayload: JwtPayload = {
       sub: user.id,
       email: user.email,
       role: user.role,
+    };
+
+    const refreshPayload = {
+      ...accessPayload,
+      jti: crypto.randomUUID(),
     };
 
     const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET');
@@ -196,18 +271,18 @@ export class AuthService {
     }
 
     const [accessToken, refreshToken] = await Promise.all([
-      this.jwtService.signAsync(payload, {
+      this.jwtService.signAsync(accessPayload, {
         secret: accessSecret,
         expiresIn: this.configService.get<string>('JWT_ACCESS_EXPIRATION', '15m'),
       }),
-      this.jwtService.signAsync(payload, {
+      this.jwtService.signAsync(refreshPayload, {
         secret: refreshSecret,
         expiresIn: this.configService.get<string>('JWT_REFRESH_EXPIRATION', '7d'),
       }),
     ]);
 
-    // Save hashed refresh token in DB
-    const tokenHash = await bcrypt.hash(refreshToken, 10);
+    // Store full SHA-256 digest (bcrypt truncates JWTs at 72 bytes, breaking rotation checks)
+    const tokenHash = this.hashRefreshToken(refreshToken);
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
@@ -243,10 +318,10 @@ export class AuthService {
     fileBuffer: Buffer,
     mimetype: string,
   ): Promise<{ profile_picture_url: string }> {
-    // Server-side MIME validation (defense in depth — Multer filter is first line)
+    // Server-side MIME + magic-byte validation (defense in depth)
     const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-    if (!allowedMimeTypes.includes(mimetype)) {
-      throw new BadRequestException('Only JPEG, PNG, GIF, and WebP images are allowed.');
+    if (!allowedMimeTypes.includes(mimetype) || !this.isValidImageMagicBytes(fileBuffer, mimetype)) {
+      throw new BadRequestException('Invalid image file. Only genuine JPEG, PNG, GIF, and WebP images are allowed.');
     }
 
     const cloudName = this.configService.get<string>('CLOUDINARY_CLOUD_NAME');
@@ -256,7 +331,7 @@ export class AuthService {
 
     if (!cloudinaryUrl && (!cloudName || !apiKey || !apiSecret)) {
       throw new BadRequestException(
-        'Profile picture upload is not configured. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in .env.',
+        'Profile picture upload is currently unavailable.',
       );
     }
 
@@ -271,7 +346,8 @@ export class AuthService {
       url = await uploadToCloudinary(fileBuffer, userId);
     } catch (err: any) {
       const msg = err?.message || err?.error?.message || 'Cloudinary upload failed';
-      throw new BadRequestException(`Cloudinary Error: ${msg}. Please check your Cloudinary Cloud Name and API keys in backend/.env.`);
+      this.logger.error(`Cloudinary upload failed for user ${userId}: ${msg}`);
+      throw new BadRequestException('Failed to upload profile picture. Please try again later.');
     }
 
     user.profile_picture_url = url;

@@ -40,6 +40,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           setLoading(false);
           return;
         }
+        if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/.test(password)) {
+          setError(
+            'Password must be at least 8 characters and include uppercase, lowercase, and a number.',
+          );
+          setLoading(false);
+          return;
+        }
         const res = await authApi.register(name.trim(), email.trim(), password);
         onSuccess(res.user);
       } else {
@@ -168,7 +175,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       Forgot password?
                     </button>
                   ) : (
-                    <span className="text-[10px] text-slate-400 font-code">Min 6 chars</span>
+                    <span className="text-[10px] text-slate-400 font-code">8+ chars, A-Z, a-z, 0-9</span>
                   )}
                 </div>
                 <div className="relative flex items-center">
@@ -178,7 +185,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={mode === 'register' ? 8 : 1}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Enter Password"

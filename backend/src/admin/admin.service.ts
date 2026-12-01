@@ -2,6 +2,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  BadRequestException,
   OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -18,6 +19,8 @@ import { UpdateSettingsDto } from './dto/update-settings.dto';
 export class AdminService implements OnModuleInit {
   private readonly logger = new Logger(AdminService.name);
   private cachedSettings: SystemSetting | null = null;
+  private settingsCacheExpiresAt = 0;
+  private readonly SETTINGS_CACHE_TTL_MS = 5000;
 
   constructor(
     @InjectRepository(SystemSetting)
@@ -149,21 +152,25 @@ export class AdminService implements OnModuleInit {
     }
 
     this.cachedSettings = settings;
+    this.settingsCacheExpiresAt = Date.now() + this.SETTINGS_CACHE_TTL_MS;
     return settings;
   }
 
   async getSettings(): Promise<SystemSetting> {
-    if (this.cachedSettings) return this.cachedSettings;
+    if (this.cachedSettings && Date.now() < this.settingsCacheExpiresAt) {
+      return this.cachedSettings;
+    }
     return this.loadOrInitSettings();
   }
 
   async updateSettings(dto: UpdateSettingsDto): Promise<SystemSetting> {
-    let settings = await this.getSettings();
+    let settings = await this.loadOrInitSettings();
     const { id, updated_at, ...payload } = dto;
     Object.assign(settings, payload);
     settings.updated_at = new Date();
     const updated = await this.settingsRepo.save(settings);
     this.cachedSettings = updated;
+    this.settingsCacheExpiresAt = Date.now() + this.SETTINGS_CACHE_TTL_MS;
     this.logger.log(`Platform settings updated: ${JSON.stringify(payload)}`);
     return updated;
   }
@@ -404,7 +411,12 @@ export class AdminService implements OnModuleInit {
   async updateUserRole(
     userId: string,
     role: 'admin' | 'user',
+    actingAdminId?: string,
   ): Promise<{ success: boolean; role: string }> {
+    if (actingAdminId && userId === actingAdminId && role !== 'admin') {
+      throw new BadRequestException('You cannot demote your own administrator account.');
+    }
+
     const user = await this.usersRepo.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found.');
 
@@ -417,12 +429,22 @@ export class AdminService implements OnModuleInit {
   async updateUserStatus(
     userId: string,
     isActive: boolean,
+    actingAdminId?: string,
   ): Promise<{ success: boolean; is_active: boolean }> {
+    if (actingAdminId && userId === actingAdminId && !isActive) {
+      throw new BadRequestException('You cannot suspend your own administrator account.');
+    }
+
     const user = await this.usersRepo.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found.');
 
     user.is_active = isActive;
     await this.usersRepo.save(user);
+    if (!isActive) {
+      await this.usersRepo
+        .query(`UPDATE "refresh_tokens" SET "is_revoked" = true WHERE "user_id" = $1`, [userId])
+        .catch(() => {});
+    }
     this.logger.log(`User ${user.email} status updated to is_active=${isActive}`);
     return { success: true, is_active: user.is_active };
   }

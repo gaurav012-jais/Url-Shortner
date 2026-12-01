@@ -179,6 +179,7 @@ export const CreateLinkView: React.FC<CreateLinkViewProps> = ({
       custom_alias: customAlias.trim(),
       domain: isPlatformPreset ? undefined : activeDomain,
       tags: tags.length ? tags : undefined,
+      fetch_metadata: localStorage.getItem('zelnk_auto_fetch_metadata') !== 'false',
     };
 
     if (title.trim()) payload.title = title.trim();
@@ -1114,8 +1115,8 @@ export const CreateLinkView: React.FC<CreateLinkViewProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            if (fullDestination) {
-                              window.open(fullDestination, '_blank');
+                            if (fullDestination && /^https?:\/\//i.test(fullDestination)) {
+                              window.open(fullDestination, '_blank', 'noopener,noreferrer');
                             }
                           }}
                           className="p-1.5 rounded hover:bg-surface-container text-on-surface-variant hover:text-primary transition"

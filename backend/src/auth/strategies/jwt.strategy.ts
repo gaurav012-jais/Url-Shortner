@@ -24,10 +24,8 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       throw new Error('FATAL: JWT_ACCESS_SECRET is not set in environment. Server cannot start safely.');
     }
     super({
-      jwtFromRequest: ExtractJwt.fromExtractors([
-        (req: any) => req?.cookies?.access_token || null,
-        ExtractJwt.fromAuthHeaderAsBearerToken(),
-      ]),
+      // Enforce Authorization: Bearer tokens only — eliminates cross-site cookie CSRF
+      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
       secretOrKey: accessSecret,
     });

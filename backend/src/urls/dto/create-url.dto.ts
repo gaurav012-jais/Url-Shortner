@@ -7,13 +7,16 @@ import {
   IsDateString,
   IsInt,
   Min,
+  Max,
   MaxLength,
   IsArray,
   ArrayMaxSize,
+  IsBoolean,
 } from 'class-validator';
 
 export class CreateUrlDto {
   @IsNotEmpty({ message: 'Original URL cannot be empty' })
+  @MaxLength(2048, { message: 'Original URL cannot exceed 2048 characters' })
   @IsUrl(
     {
       protocols: ['http', 'https'],
@@ -64,11 +67,16 @@ export class CreateUrlDto {
   @IsOptional()
   @IsInt({ message: 'Max clicks must be an integer' })
   @Min(1, { message: 'Max clicks must be at least 1' })
+  @Max(100000000, { message: 'Max clicks cannot exceed 100,000,000' })
   max_clicks?: number;
 
   @IsOptional()
   @IsString({ message: 'Password must be a string' })
   @MaxLength(100, { message: 'Password cannot exceed 100 characters' })
   password?: string;
+
+  @IsOptional()
+  @IsBoolean({ message: 'fetch_metadata must be a boolean' })
+  fetch_metadata?: boolean;
 }
 

@@ -46,6 +46,7 @@ export interface CreateUrlPayload {
   expires_at?: string;
   max_clicks?: number;
   password?: string;
+  fetch_metadata?: boolean;
 }
 
 export interface BulkCreatePayload {
