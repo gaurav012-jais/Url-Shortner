@@ -8,6 +8,7 @@ import {
   HttpStatus,
   GoneException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { Response, Request } from 'express';
@@ -16,6 +17,7 @@ import * as bcrypt from 'bcrypt';
 import { UrlsService } from '../urls/urls.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AdminService } from '../admin/admin.service';
+import { RedisService } from '../redis/redis.service';
 import { isPaidPlanActive } from '../users/utils/plan.util';
 
 function escapeHtml(s: string): string {
@@ -41,17 +43,37 @@ export class RedirectsController {
     private readonly analyticsService: AnalyticsService,
     private readonly configService: ConfigService,
     private readonly adminService: AdminService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     const rawFrontend =
       this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000';
     this.frontendUrl = rawFrontend.split(',')[0].trim();
   }
 
-  private checkRateLimit(ip: string): {
+  private async checkRateLimit(ip: string): Promise<{
     allowed: boolean;
     retryAfterSeconds: number;
     remainingAttempts: number;
-  } {
+  }> {
+    if (this.redisService) {
+      const { totalHits, timeToExpireMs } = await this.redisService.incrementWindow(
+        `pwd_rl:${ip}`,
+        this.rateLimitWindowMs,
+      );
+      if (totalHits > this.maxAttemptsPerWindow) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil(timeToExpireMs / 1000)),
+          remainingAttempts: 0,
+        };
+      }
+      return {
+        allowed: true,
+        retryAfterSeconds: 0,
+        remainingAttempts: Math.max(0, this.maxAttemptsPerWindow - totalHits),
+      };
+    }
+
     const now = Date.now();
     const attempts = (this.ipAttempts.get(ip) || []).filter(
       (t) => now - t < this.rateLimitWindowMs,
@@ -287,8 +309,8 @@ export class RedirectsController {
         );
       }
 
-      // 2. IP Rate Limiting Check (Anti-Brute Force per IP)
-      const rateLimit = this.checkRateLimit(clientIp);
+      // 2. IP Rate Limiting Check (Anti-Brute Force per IP via Redis/fallback)
+      const rateLimit = await this.checkRateLimit(clientIp);
       if (!rateLimit.allowed) {
         return res
           .status(HttpStatus.TOO_MANY_REQUESTS)

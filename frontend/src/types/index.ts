@@ -49,6 +49,16 @@ export interface CreateUrlPayload {
   fetch_metadata?: boolean;
 }
 
+export interface UpdateUrlPayload {
+  original_url?: string;
+  title?: string | null;
+  tags?: string[];
+  expires_at?: string | null;
+  max_clicks?: number | null;
+  password?: string;
+  remove_password?: boolean;
+}
+
 export interface BulkCreatePayload {
   urls: CreateUrlPayload[];
 }
@@ -137,6 +147,22 @@ export interface AdminOverviewStats {
   expiredUrls: number;
   activeUrls: number;
   todayClicks: number;
+}
+
+export interface AdminSystemHealth {
+  status: 'ok' | 'degraded';
+  environment: string;
+  uptimeSeconds: number;
+  memoryRssMb: number;
+  database: {
+    connected: boolean;
+    poolMax: number;
+  };
+  redis: {
+    configured: boolean;
+    connected: boolean;
+  };
+  timestamp: string;
 }
 
 export interface AdminUrlItem {

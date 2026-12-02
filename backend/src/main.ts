@@ -3,6 +3,7 @@ import { ValidationPipe, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 const cookieParser = require('cookie-parser');
 
 async function bootstrap() {
@@ -69,15 +70,13 @@ async function bootstrap() {
     credentials: true,
   });
 
-  // Global Validation Pipe for strict DTO checking
+  // Global Exception Filter & Strict Validation Pipe (explicit types, no boolean coercion footguns)
+  app.useGlobalFilters(new AllExceptionsFilter());
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
       forbidNonWhitelisted: true,
       transform: true,
-      transformOptions: {
-        enableImplicitConversion: true,
-      },
     }),
   );
 

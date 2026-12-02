@@ -1,28 +1,91 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { App as CapApp } from '@capacitor/app';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
-import { CreateLinkView } from './components/CreateLinkView';
-import { LinksListView } from './components/LinksListView';
-import { OverviewView } from './components/OverviewView';
-import { LandingPageView } from './components/LandingPageView';
-import { QrCodeModal } from './components/QrCodeModal';
-import { LinkAnalyticsModal } from './components/LinkAnalyticsModal';
-import { SettingsView } from './components/SettingsView';
-import { AdminConsoleView } from './components/AdminConsoleView';
-import { SubscriptionView } from './components/SubscriptionView';
-import { AuthModal } from './components/AuthModal';
-import { AuthGatewayView } from './components/AuthGatewayView';
 import { PullToRefresh } from './components/PullToRefresh';
 import { TopProgressBar } from './components/TopProgressBar';
 import { DeleteConfirmationModal } from './components/DeleteConfirmationModal';
-import { PreviewCardModal } from './components/PreviewCardModal';
 import { UrlItem, User } from './types';
 import { urlApi, authApi } from './services/api';
 
+const CreateLinkView = lazy(() =>
+  import('./components/CreateLinkView').then((m) => ({ default: m.CreateLinkView })),
+);
+const LinksListView = lazy(() =>
+  import('./components/LinksListView').then((m) => ({ default: m.LinksListView })),
+);
+const OverviewView = lazy(() =>
+  import('./components/OverviewView').then((m) => ({ default: m.OverviewView })),
+);
+const LandingPageView = lazy(() =>
+  import('./components/LandingPageView').then((m) => ({ default: m.LandingPageView })),
+);
+const QrCodeModal = lazy(() =>
+  import('./components/QrCodeModal').then((m) => ({ default: m.QrCodeModal })),
+);
+const LinkAnalyticsModal = lazy(() =>
+  import('./components/LinkAnalyticsModal').then((m) => ({ default: m.LinkAnalyticsModal })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const AdminConsoleView = lazy(() =>
+  import('./components/AdminConsoleView').then((m) => ({ default: m.AdminConsoleView })),
+);
+const SubscriptionView = lazy(() =>
+  import('./components/SubscriptionView').then((m) => ({ default: m.SubscriptionView })),
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal })),
+);
+const AuthGatewayView = lazy(() =>
+  import('./components/AuthGatewayView').then((m) => ({ default: m.AuthGatewayView })),
+);
+const PreviewCardModal = lazy(() =>
+  import('./components/PreviewCardModal').then((m) => ({ default: m.PreviewCardModal })),
+);
+const EditLinkModal = lazy(() =>
+  import('./components/EditLinkModal').then((m) => ({ default: m.EditLinkModal })),
+);
+
+const VALID_TABS = new Set([
+  'overview',
+  'create-link',
+  'links',
+  'qr-codes',
+  'subscription',
+  'settings',
+  'admin',
+  'landing',
+]);
+
+function getInitialTabFromUrl(): string {
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '');
+  if (VALID_TABS.has(seg)) return seg;
+  return 'create-link';
+}
+
+const LazyFallback: React.FC = () => (
+  <div className="p-8 flex items-center justify-center text-xs text-on-surface-variant gap-2">
+    <div className="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+    <span>Loading view...</span>
+  </div>
+);
+
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState('create-link');
+  const [activeTab, setActiveTabState] = useState(getInitialTabFromUrl);
+  const [apiOnline, setApiOnline] = useState(true);
+
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab);
+    if (VALID_TABS.has(tab) && !window.location.pathname.startsWith('/preview/')) {
+      const targetPath = `/${tab}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ tab }, '', targetPath);
+      }
+    }
+  };
   const [workspaceName, setWorkspaceName] = useState(() => {
     return localStorage.getItem('zelnk_workspace_name') || 'personal-prod';
   });
@@ -31,6 +94,7 @@ export const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedQrUrl, setSelectedQrUrl] = useState<UrlItem | null>(null);
   const [selectedAnalyticsUrl, setSelectedAnalyticsUrl] = useState<UrlItem | null>(null);
+  const [editingUrl, setEditingUrl] = useState<UrlItem | null>(null);
   const [deleteConfirmUrl, setDeleteConfirmUrl] = useState<UrlItem | null>(null);
   const [previewUrl, setPreviewUrl] = useState<UrlItem | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -170,12 +234,26 @@ export const App: React.FC = () => {
     await fetchUrls(true);
   };
 
+  // Sync browser Back/Forward navigation with activeTab
+  useEffect(() => {
+    const handlePopState = () => {
+      const seg = window.location.pathname.replace(/^\/+|\/+$/g, '');
+      if (VALID_TABS.has(seg)) {
+        setActiveTabState(seg);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
   const fetchUrls = async (isBackground = false) => {
     try {
       if (!isBackground) setLoading(true);
       const res = await urlApi.getUrls(1, 100);
       setUrls(res.data);
+      setApiOnline(true);
     } catch (err) {
+      setApiOnline(false);
       console.error('Failed to fetch URLs:', err);
     } finally {
       if (!isBackground) setLoading(false);
@@ -256,6 +334,11 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSaveEditUrl = async (id: string, payload: import('./types').UpdateUrlPayload) => {
+    const updated = await urlApi.updateUrl(id, payload);
+    setUrls((prev) => prev.map((u) => (u.id === id ? updated : u)));
+  };
+
   const handleLogout = async () => {
     await authApi.logout();
     setCurrentUser(null);
@@ -277,7 +360,7 @@ export const App: React.FC = () => {
   // --- Starting Screen: Auth Gateway (Sign In / Register / Guest Mode) ---
   if (!currentUser && !isGuestSession) {
     return (
-      <>
+      <Suspense fallback={<LazyFallback />}>
         <AuthGatewayView
           onSuccess={(user) => {
             setCurrentUser(user);
@@ -299,7 +382,13 @@ export const App: React.FC = () => {
           error={previewError}
           onClose={closePreviewModal}
         />
-      </>
+
+        <EditLinkModal
+          url={editingUrl}
+          onClose={() => setEditingUrl(null)}
+          onSave={handleSaveEditUrl}
+        />
+      </Suspense>
     );
   }
 
@@ -325,6 +414,7 @@ export const App: React.FC = () => {
         onCloseMobile={() => setIsMobileNavOpen(false)}
         isAdmin={currentUser?.role === 'admin'}
         workspaceName={workspaceName}
+        apiOnline={apiOnline}
       />
 
       <div className="pl-0 lg:pl-64 flex flex-col min-h-screen pb-16 lg:pb-0">
@@ -352,6 +442,7 @@ export const App: React.FC = () => {
         {/* Main Content Area with Native Pull-To-Refresh */}
         <PullToRefresh onRefresh={handlePullRefresh}>
           <main className={`w-full flex-1 ${activeTab !== 'landing' ? 'pt-14' : ''}`}>
+            <Suspense fallback={<LazyFallback />}>
             {activeTab === 'landing' && (
               <LandingPageView
                 onOpenConsole={() => setActiveTab('create-link')}
@@ -378,6 +469,7 @@ export const App: React.FC = () => {
                 searchQuery={searchQuery}
                 onNavigateToCreate={() => setActiveTab('create-link')}
                 onToggleActive={handleToggleActive}
+                onEditUrl={(url) => setEditingUrl(url)}
                 onDeleteUrl={handleDeleteUrl}
                 onOpenQr={(url) => setSelectedQrUrl(url)}
                 onOpenAnalytics={(url) => setSelectedAnalyticsUrl(url)}
@@ -581,6 +673,7 @@ export const App: React.FC = () => {
             {activeTab === 'admin' && currentUser?.role === 'admin' && (
               <AdminConsoleView onBackToUserView={() => setActiveTab('overview')} />
             )}
+            </Suspense>
           </main>
         </PullToRefresh>
       </div>
@@ -634,45 +727,49 @@ export const App: React.FC = () => {
         </nav>
       )}
 
-      {/* Dynamic QR Code Modal with PNG and SVG export */}
-      <QrCodeModal url={selectedQrUrl} onClose={() => setSelectedQrUrl(null)} />
+      {/* Lazy-Loaded Modals */}
+      <Suspense fallback={null}>
+        <QrCodeModal url={selectedQrUrl} onClose={() => setSelectedQrUrl(null)} />
 
-      {/* Deep Link Analytics Telemetry Modal */}
-      <LinkAnalyticsModal
-        url={selectedAnalyticsUrl}
-        onClose={() => setSelectedAnalyticsUrl(null)}
-      />
+        <LinkAnalyticsModal
+          url={selectedAnalyticsUrl}
+          onClose={() => setSelectedAnalyticsUrl(null)}
+        />
 
-      {/* Delete Confirmation Modal Popup */}
-      <DeleteConfirmationModal
-        isOpen={!!deleteConfirmUrl}
-        url={deleteConfirmUrl}
-        onClose={() => setDeleteConfirmUrl(null)}
-        onConfirm={handleConfirmDelete}
-      />
+        <DeleteConfirmationModal
+          isOpen={!!deleteConfirmUrl}
+          url={deleteConfirmUrl}
+          onClose={() => setDeleteConfirmUrl(null)}
+          onConfirm={handleConfirmDelete}
+        />
 
-      {/* Link Preview Modal (for /preview/:code) */}
-      <PreviewCardModal
-        url={previewUrl}
-        loading={previewLoading}
-        error={previewError}
-        onClose={closePreviewModal}
-      />
+        <PreviewCardModal
+          url={previewUrl}
+          loading={previewLoading}
+          error={previewError}
+          onClose={closePreviewModal}
+        />
 
-      {/* Auth Modal (Sign In / Register) */}
-      <AuthModal
-        isOpen={isAuthModalOpen}
-        onClose={() => setIsAuthModalOpen(false)}
-        onSuccess={(user) => {
-          setCurrentUser(user);
-          setIsGuestSession(false);
-          if (user.role !== 'admin' && activeTab === 'admin') {
-            setActiveTab('overview');
-          }
-          localStorage.removeItem('linkflow_is_guest');
-          fetchUrls();
-        }}
-      />
+        <EditLinkModal
+          url={editingUrl}
+          onClose={() => setEditingUrl(null)}
+          onSave={handleSaveEditUrl}
+        />
+
+        <AuthModal
+          isOpen={isAuthModalOpen}
+          onClose={() => setIsAuthModalOpen(false)}
+          onSuccess={(user) => {
+            setCurrentUser(user);
+            setIsGuestSession(false);
+            if (user.role !== 'admin' && activeTab === 'admin') {
+              setActiveTab('overview');
+            }
+            localStorage.removeItem('linkflow_is_guest');
+            fetchUrls();
+          }}
+        />
+      </Suspense>
       {/* Native Android Double-Tap Exit Toast */}
       {exitToast && (
         <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-zinc-900/95 text-white text-xs font-medium rounded-full shadow-2xl backdrop-blur-md animate-toast flex items-center gap-2 pointer-events-none border border-white/10">

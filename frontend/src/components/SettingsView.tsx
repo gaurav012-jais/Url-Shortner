@@ -113,6 +113,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'https://zelnk.onrender.com';
 
+  // Security Actions State
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [pwStatus, setPwStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [pwLoading, setPwLoading] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwStatus(null);
+    if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/.test(newPassword)) {
+      setPwStatus({
+        type: 'error',
+        text: 'New password must be at least 8 characters and include uppercase, lowercase, and a number.',
+      });
+      return;
+    }
+    try {
+      setPwLoading(true);
+      const res = await authApi.changePassword(currentPassword, newPassword);
+      setPwStatus({ type: 'success', text: res.message });
+      setCurrentPassword('');
+      setNewPassword('');
+    } catch (err: any) {
+      const msg = err?.response?.data?.message || 'Failed to change password.';
+      setPwStatus({ type: 'error', text: Array.isArray(msg) ? msg.join(', ') : msg });
+    } finally {
+      setPwLoading(false);
+    }
+  };
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteError(null);
+    if (!window.confirm('Permanently delete your account and avatar? This cannot be undone.')) {
+      return;
+    }
+    try {
+      setDeletingAccount(true);
+      await authApi.deleteAccount(deletePassword);
+    } catch (err: any) {
+      const msg = err?.response?.data?.message || 'Failed to delete account.';
+      setDeleteError(Array.isArray(msg) ? msg.join(', ') : msg);
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
   const handleSavePreferences = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanWorkspace = workspaceName.trim() || 'personal-prod';
@@ -645,13 +695,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
-                <div className="pt-3">
+                <div className="pt-3 flex flex-wrap items-center gap-2">
                   <button
                     onClick={onLogout}
                     className="px-4 py-2 rounded-xl bg-error-container/20 hover:bg-error-container text-error text-xs font-bold transition flex items-center gap-1.5"
                   >
                     <span className="material-symbols-outlined text-[16px]">logout</span>
-                    <span>Sign Out of Account</span>
+                    <span>Sign Out This Device</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => authApi.logoutAll()}
+                    className="px-4 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold transition flex items-center gap-1.5 border border-outline-variant/30"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">devices</span>
+                    <span>Revoke All Sessions</span>
                   </button>
                 </div>
               </div>
@@ -661,6 +719,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             )}
           </div>
+
+          {currentUser && (
+            <div className="space-y-6">
+              {/* Change Password Card */}
+              <div className="bg-surface-container-lowest p-6 rounded-2xl border border-outline-variant/30 shadow-sm space-y-4">
+                <div className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-primary text-[20px]">lock_reset</span>
+                  <h3 className="text-sm font-semibold text-on-surface">Change Password</h3>
+                </div>
+                {pwStatus && (
+                  <div
+                    className={`p-2.5 rounded-xl text-xs font-medium ${
+                      pwStatus.type === 'success'
+                        ? 'bg-tertiary-container/20 text-tertiary border border-tertiary/30'
+                        : 'bg-error-container/20 text-error border border-error/30'
+                    }`}
+                  >
+                    {pwStatus.text}
+                  </div>
+                )}
+                <form onSubmit={handleChangePassword} className="space-y-3 text-xs">
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Current password"
+                    className="w-full px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/30 text-on-surface outline-none focus:border-primary"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="New password (8+ chars, A-Z, a-z, 0-9)"
+                    className="w-full px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/30 text-on-surface outline-none focus:border-primary"
+                  />
+                  <button
+                    type="submit"
+                    disabled={pwLoading}
+                    className="px-4 py-2 rounded-xl bg-primary hover:bg-primary-container text-on-primary font-bold transition disabled:opacity-60"
+                  >
+                    {pwLoading ? 'Updating...' : 'Update Password'}
+                  </button>
+                </form>
+              </div>
+
+              {/* Danger Zone: Delete Account */}
+              <div className="bg-surface-container-lowest p-6 rounded-2xl border border-error/30 shadow-sm space-y-3">
+                <div className="flex items-center gap-2 text-error">
+                  <span className="material-symbols-outlined text-[20px]">delete_forever</span>
+                  <h3 className="text-sm font-bold">Danger Zone — Delete Account</h3>
+                </div>
+                <p className="text-xs text-on-surface-variant">
+                  Permanently remove your profile, refresh sessions, and avatar. Enter your password to confirm.
+                </p>
+                {deleteError && (
+                  <div className="p-2.5 rounded-xl bg-error-container/20 text-error text-xs font-medium">
+                    {deleteError}
+                  </div>
+                )}
+                <form onSubmit={handleDeleteAccount} className="flex flex-col sm:flex-row gap-2 text-xs">
+                  <input
+                    type="password"
+                    required
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                    placeholder="Confirm your password"
+                    className="flex-1 px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/30 text-on-surface outline-none focus:border-error"
+                  />
+                  <button
+                    type="submit"
+                    disabled={deletingAccount}
+                    className="px-4 py-2 rounded-xl bg-error text-white font-bold hover:opacity-90 transition disabled:opacity-60 shrink-0"
+                  >
+                    {deletingAccount ? 'Deleting...' : 'Delete Account'}
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -1,14 +1,16 @@
-import { Controller, Get, HttpStatus, Res } from '@nestjs/common';
+import { Controller, Get, HttpStatus, Optional, Res } from '@nestjs/common';
 import { Response } from 'express';
 import { DataSource } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
+import { RedisService } from '../redis/redis.service';
 
 @Controller('health')
 export class HealthController {
   constructor(
     private readonly dataSource: DataSource,
     private readonly configService: ConfigService,
-  ) { }
+    @Optional() private readonly redisService?: RedisService,
+  ) {}
 
   @Get()
   async checkHealth(@Res() res: Response) {
@@ -42,6 +44,10 @@ export class HealthController {
       database: {
         initialized: isDbConnected,
         ping: dbPing ? 'pong' : 'failed',
+      },
+      redis: {
+        configured: this.redisService?.isConfigured() ?? false,
+        connected: this.redisService?.isConnected() ?? false,
       },
     });
   }

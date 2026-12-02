@@ -17,24 +17,43 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onSuccess,
   initialMode = 'login',
 }) => {
-  const [mode, setMode] = useState<'login' | 'register'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfoMessage(null);
     setLoading(true);
 
     try {
-      if (mode === 'register') {
+      if (mode === 'forgot') {
+        const res = await authApi.forgotPassword(email.trim());
+        setInfoMessage(res.message);
+        setMode('reset');
+      } else if (mode === 'reset') {
+        if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/.test(password)) {
+          setError(
+            'New password must be at least 8 characters and include uppercase, lowercase, and a number.',
+          );
+          setLoading(false);
+          return;
+        }
+        const res = await authApi.resetPassword(resetToken.trim(), password);
+        setInfoMessage(res.message);
+        setPassword('');
+        setMode('login');
+      } else if (mode === 'register') {
         if (!name.trim()) {
           setError('Please enter your full name.');
           setLoading(false);
@@ -49,11 +68,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }
         const res = await authApi.register(name.trim(), email.trim(), password);
         onSuccess(res.user);
+        onClose();
       } else {
         const res = await authApi.login(email.trim(), password);
         onSuccess(res.user);
+        onClose();
       }
-      onClose();
     } catch (err: any) {
       const msg =
         err?.response?.data?.message ||
@@ -98,13 +118,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
 
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              {mode === 'login' ? 'Sign In to your Account' : 'Create your Account'}
+              {mode === 'login'
+                ? 'Sign In to your Account'
+                : mode === 'register'
+                ? 'Create your Account'
+                : mode === 'forgot'
+                ? 'Reset Password'
+                : 'Enter Reset Token'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-5">
               {mode === 'login'
                 ? 'Welcome back! Enter your credentials to access your workspace.'
-                : 'Get started with permanent short links, vanity domains & analytics.'}
+                : mode === 'register'
+                ? 'Get started with permanent short links, vanity domains & analytics.'
+                : mode === 'forgot'
+                ? 'Enter your account email to receive password reset instructions.'
+                : 'Paste the reset token from your email and choose a new password.'}
             </p>
+
+            {/* Info Banner */}
+            {infoMessage && (
+              <div className="p-3 mb-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-2 animate-fade-in">
+                <span className="material-symbols-outlined text-[16px] text-emerald-600 shrink-0">check_circle</span>
+                <span>{infoMessage}</span>
+              </div>
+            )}
 
             {/* Error Banner */}
             {error && (
@@ -139,36 +177,58 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               )}
 
               {/* Email Input */}
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Email
-                </label>
-                <div className="relative flex items-center">
-                  <span className="material-symbols-outlined absolute left-3 text-[18px] text-slate-400 pointer-events-none">
-                    mail
-                  </span>
+              {mode !== 'reset' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Email
+                  </label>
+                  <div className="relative flex items-center">
+                    <span className="material-symbols-outlined absolute left-3 text-[18px] text-slate-400 pointer-events-none">
+                      mail
+                    </span>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Enter Email"
+                      className="w-full h-10 pl-9 pr-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15 transition-all"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Reset Token Input (Reset Mode) */}
+              {mode === 'reset' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Reset Token
+                  </label>
                   <input
-                    type="email"
+                    type="text"
                     required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Enter Email"
-                    className="w-full h-10 pl-9 pr-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15 transition-all"
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder="Paste reset token"
+                    className="w-full h-10 px-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs font-code text-slate-900 dark:text-white outline-none focus:border-indigo-600"
                   />
                 </div>
-              </div>
+              )}
 
               {/* Password Input with Eye Toggle & Forgot Password Link */}
+              {mode !== 'forgot' && (
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Password
+                    {mode === 'reset' ? 'New Password' : 'Password'}
                   </label>
                   {mode === 'login' ? (
                     <button
                       type="button"
                       onClick={() => {
-                        setError('For demo/self-hosted instances, use your configured admin password or create a new account.');
+                        setError(null);
+                        setInfoMessage(null);
+                        setMode('forgot');
                       }}
                       className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
                     >
@@ -185,7 +245,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={mode === 'register' ? 8 : 1}
+                    minLength={mode === 'register' || mode === 'reset' ? 8 : 1}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Enter Password"
@@ -203,8 +263,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </button>
                 </div>
               </div>
+              )}
 
               {/* Remember Me Checkbox */}
+              {(mode === 'login' || mode === 'register') && (
               <div className="flex items-center justify-between pt-1">
                 <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
@@ -218,8 +280,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </span>
                 </label>
               </div>
+              )}
 
-              {/* Bold Vibrant Sign In Button (matching reference image) */}
+              {/* Bold Vibrant Sign In Button */}
               <button
                 type="submit"
                 disabled={loading}
@@ -228,10 +291,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {loading ? (
                   <>
                     <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>Signing In...</span>
+                    <span>Processing...</span>
                   </>
                 ) : (
-                  <span>{mode === 'login' ? 'SIGN IN' : 'CREATE ACCOUNT'}</span>
+                  <span>
+                    {mode === 'login'
+                      ? 'SIGN IN'
+                      : mode === 'register'
+                      ? 'CREATE ACCOUNT'
+                      : mode === 'forgot'
+                      ? 'SEND RESET LINK'
+                      : 'RESET PASSWORD'}
+                  </span>
                 )}
               </button>
             </form>

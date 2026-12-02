@@ -5,6 +5,7 @@ import {
   NotFoundException,
   BadRequestException,
   Logger,
+  Optional,
   OnModuleInit,
   OnModuleDestroy,
 } from '@nestjs/common';
@@ -19,14 +20,29 @@ import { RefreshToken } from './entities/refresh-token.entity';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
+import { DeleteAccountDto } from './dto/delete-account.dto';
 import { JwtPayload } from './strategies/jwt.strategy';
-import { uploadToCloudinary, configureCloudinary } from '../users/utils/cloudinary.util';
+import {
+  uploadToCloudinary,
+  configureCloudinary,
+  deleteCloudinaryAvatar,
+} from '../users/utils/cloudinary.util';
 import { issueSignedGuestId } from './utils/guest-session.util';
+import { RedisService } from '../redis/redis.service';
+
+const DUMMY_BCRYPT_HASH =
+  '$2b$10$CwTycUXWue0Thq9StjUM0uJ8h7b6eY2G6P7hY7u2rU6b8x8q0F8W2';
 
 @Injectable()
 export class AuthService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AuthService.name);
   private cleanupTimer: NodeJS.Timeout | null = null;
+  private readonly failedLoginAttempts = new Map<string, { count: number; lockedUntil: number }>();
+  private readonly LOGIN_MAX_ATTEMPTS = 5;
+  private readonly LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
 
   constructor(
     @InjectRepository(User)
@@ -35,6 +51,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     private readonly refreshTokensRepository: Repository<RefreshToken>,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     // Configure Cloudinary for profile picture uploads
     const cloudName = this.configService.get<string>('CLOUDINARY_CLOUD_NAME');
@@ -145,16 +162,29 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     const { email, password } = loginDto;
     const normalizedEmail = email.toLowerCase().trim();
 
+    const lockEntry = this.failedLoginAttempts.get(normalizedEmail);
+    if (lockEntry && lockEntry.lockedUntil > Date.now()) {
+      const waitMins = Math.max(1, Math.ceil((lockEntry.lockedUntil - Date.now()) / 60000));
+      throw new UnauthorizedException(
+        `Too many failed login attempts. Try again in ${waitMins} minute(s).`,
+      );
+    }
+
     const user = await this.usersRepository.findOne({
       where: { email: normalizedEmail },
     });
 
-    if (!user) {
-      throw new UnauthorizedException('Invalid email or password.');
-    }
+    // Constant-time bcrypt check even when user does not exist to prevent timing enumeration
+    const hashToCompare = user?.password_hash || DUMMY_BCRYPT_HASH;
+    const isPasswordValid = await bcrypt.compare(password, hashToCompare);
 
-    const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    if (!isPasswordValid) {
+    if (!user || !isPasswordValid) {
+      const current = this.failedLoginAttempts.get(normalizedEmail) || { count: 0, lockedUntil: 0 };
+      const nextCount = (current.lockedUntil && current.lockedUntil <= Date.now() ? 0 : current.count) + 1;
+      this.failedLoginAttempts.set(normalizedEmail, {
+        count: nextCount,
+        lockedUntil: nextCount >= this.LOGIN_MAX_ATTEMPTS ? Date.now() + this.LOGIN_LOCKOUT_MS : 0,
+      });
       throw new UnauthorizedException('Invalid email or password.');
     }
 
@@ -162,6 +192,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('Your account has been deactivated. Please contact support.');
     }
 
+    this.failedLoginAttempts.delete(normalizedEmail);
     const tokens = await this.generateTokens(user);
 
     return {
@@ -229,12 +260,155 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async logout(userId: string) {
+  async logout(userId: string, refreshToken?: string) {
+    if (refreshToken) {
+      const tokenHash = this.hashRefreshToken(refreshToken);
+      await this.refreshTokensRepository.update(
+        { user_id: userId, token_hash: tokenHash, is_revoked: false },
+        { is_revoked: true },
+      );
+      return { success: true, message: 'Logged out of current session.' };
+    }
+
     await this.refreshTokensRepository.update(
       { user_id: userId, is_revoked: false },
       { is_revoked: true },
     );
-    return { success: true, message: 'Logged out successfully.' };
+    await this.redisService?.del(`user:auth:${userId}`);
+    return { success: true, message: 'Logged out of all sessions.' };
+  }
+
+  async changePassword(userId: string, dto: ChangePasswordDto) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User not found.');
+
+    const valid = await bcrypt.compare(dto.currentPassword, user.password_hash);
+    if (!valid) {
+      throw new UnauthorizedException('Current password is incorrect.');
+    }
+
+    user.password_hash = await bcrypt.hash(dto.newPassword, 10);
+    await this.usersRepository.save(user);
+    await this.refreshTokensRepository.update(
+      { user_id: userId, is_revoked: false },
+      { is_revoked: true },
+    );
+    await this.redisService?.del(`user:auth:${userId}`);
+    return { success: true, message: 'Password updated successfully. Please sign in again.' };
+  }
+
+  async forgotPassword(dto: ForgotPasswordDto) {
+    const normalizedEmail = dto.email.toLowerCase().trim();
+    const user = await this.usersRepository.findOne({ where: { email: normalizedEmail } });
+
+    if (user && user.is_active) {
+      const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET');
+      if (accessSecret) {
+        // Bind reset token to current password hash fingerprint so it is strictly single-use
+        const pwFingerprint = crypto
+          .createHash('sha256')
+          .update(user.password_hash)
+          .digest('hex')
+          .slice(0, 16);
+
+        const resetToken = await this.jwtService.signAsync(
+          { sub: user.id, purpose: 'password_reset', fp: pwFingerprint },
+          { secret: accessSecret, expiresIn: '15m' },
+        );
+
+        const resendApiKey = this.configService.get<string>('RESEND_API_KEY');
+        const frontendUrl =
+          this.configService.get<string>('FRONTEND_URL')?.split(',')[0]?.trim() ||
+          'http://localhost:3000';
+        const resetUrl = `${frontendUrl}/?resetToken=${encodeURIComponent(resetToken)}`;
+
+        if (resendApiKey) {
+          try {
+            await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${resendApiKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                from: this.configService.get<string>('EMAIL_FROM', 'ZeLnk <noreply@zelnk.app>'),
+                to: [user.email],
+                subject: 'Reset your ZeLnk password',
+                html: `<p>Click below to reset your password (valid for 15 minutes):</p><p><a href="${resetUrl}">Reset Password</a></p>`,
+              }),
+            });
+          } catch (err: any) {
+            this.logger.warn(`Failed to send reset email: ${err?.message}`);
+          }
+        } else if (this.configService.get<string>('NODE_ENV') !== 'production') {
+          this.logger.log(`[DEV] Password reset token for ${user.email}: ${resetToken}`);
+        }
+      }
+    }
+
+    // Always return identical generic message to prevent email enumeration
+    return {
+      success: true,
+      message: 'If an account with that email exists, password reset instructions have been sent.',
+    };
+  }
+
+  async resetPassword(dto: ResetPasswordDto) {
+    const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET');
+    if (!accessSecret) {
+      throw new BadRequestException('Password reset is unavailable.');
+    }
+
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(dto.token, { secret: accessSecret });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired password reset token.');
+    }
+
+    if (payload?.purpose !== 'password_reset' || !payload?.sub || !payload?.fp) {
+      throw new UnauthorizedException('Invalid password reset token.');
+    }
+
+    const user = await this.usersRepository.findOne({ where: { id: payload.sub } });
+    if (!user || !user.is_active) {
+      throw new UnauthorizedException('User account is invalid or deactivated.');
+    }
+
+    const currentFp = crypto
+      .createHash('sha256')
+      .update(user.password_hash)
+      .digest('hex')
+      .slice(0, 16);
+
+    if (currentFp !== payload.fp) {
+      throw new UnauthorizedException('This password reset token has already been used.');
+    }
+
+    user.password_hash = await bcrypt.hash(dto.newPassword, 10);
+    await this.usersRepository.save(user);
+    await this.refreshTokensRepository.update(
+      { user_id: user.id, is_revoked: false },
+      { is_revoked: true },
+    );
+    await this.redisService?.del(`user:auth:${user.id}`);
+
+    return { success: true, message: 'Password has been reset successfully. You can now sign in.' };
+  }
+
+  async deleteAccount(userId: string, dto: DeleteAccountDto) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('User not found.');
+
+    const valid = await bcrypt.compare(dto.password, user.password_hash);
+    if (!valid) {
+      throw new UnauthorizedException('Incorrect password. Account deletion aborted.');
+    }
+
+    await deleteCloudinaryAvatar(userId);
+    await this.usersRepository.delete({ id: userId });
+    await this.redisService?.del(`user:auth:${userId}`);
+    return { success: true, message: 'Your account and sessions have been permanently deleted.' };
   }
 
   async getProfile(userId: string) {
@@ -352,6 +526,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
 
     user.profile_picture_url = url;
     await this.usersRepository.save(user);
+    await this.redisService?.del(`user:auth:${userId}`);
 
     return { profile_picture_url: url };
   }

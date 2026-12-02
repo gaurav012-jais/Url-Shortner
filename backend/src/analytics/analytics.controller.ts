@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, Headers, UseGuards } from '@nestjs/common';
+import { Controller, Get, Param, Query, Headers, UseGuards, ParseUUIDPipe } from '@nestjs/common';
 import { AnalyticsService } from './analytics.service';
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/get-user.decorator';
@@ -20,7 +20,7 @@ export class AnalyticsController {
 
   @Get(':urlId')
   async getUrlAnalytics(
-    @Param('urlId') urlId: string,
+    @Param('urlId', new ParseUUIDPipe({ version: '4' })) urlId: string,
     @CurrentUser() user: User | null,
     @Headers('x-guest-id') guestId?: string,
   ) {

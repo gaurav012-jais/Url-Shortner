@@ -6,6 +6,7 @@ import {
 import {
   SystemSettings,
   AdminOverviewStats,
+  AdminSystemHealth,
   AdminUrlItem,
   AdminUserItem,
 } from '../types';
@@ -48,6 +49,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
   // --- Telemetry State ---
   const [stats, setStats] = useState<AdminOverviewStats | null>(null);
+  const [systemHealth, setSystemHealth] = useState<AdminSystemHealth | null>(null);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -95,12 +97,16 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     }
   };
 
-  // 4. Fetch Telemetry
+  // 4. Fetch Telemetry & Live System Health
   const fetchTelemetry = async () => {
     try {
       setLoading(true);
-      const data = await adminApi.getOverview();
+      const [data, health] = await Promise.all([
+        adminApi.getOverview(),
+        adminApi.getSystemHealth().catch(() => null),
+      ]);
       setStats(data);
+      setSystemHealth(health);
     } catch (err: any) {
       console.error('Failed to fetch telemetry:', err);
     } finally {
@@ -581,7 +587,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                     : 'bg-surface-container-low text-on-surface-variant hover:bg-surface-container'
                 }`}
               >
-                {f === 'locked' ? '🔒 Locked (10 tries)' : f}
+                {f === 'locked' ? '⚠️ High Failed Attempts' : f}
               </button>
             ))}
           </div>
@@ -947,93 +953,120 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
             </div>
 
             <div className="bg-surface-container-lowest rounded-xl p-4 border border-outline-variant/30 shadow-sm">
-              <span className="text-[11px] font-semibold text-error uppercase tracking-wider">
-                Security Locked Routes
+              <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 uppercase tracking-wider">
+                Flagged Passcode Routes
               </span>
-              <div className="text-2xl font-bold font-code text-error mt-1">
+              <div className="text-2xl font-bold font-code text-amber-600 dark:text-amber-400 mt-1">
                 {stats?.lockedUrls || 0}
               </div>
               <p className="text-[11px] text-on-surface-variant mt-1">
-                Exceeded 10 passcode attempts
+                10+ failed passcode attempts logged
               </p>
             </div>
           </div>
 
-          {/* Infrastructure Health Status */}
+          {/* Live Infrastructure Health Status */}
           <div className="bg-surface-container-lowest rounded-xl border border-outline-variant/30 p-4 sm:p-5 shadow-sm flex flex-col gap-3">
             <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-tertiary animate-pulse" />
-              Core Infrastructure Telemetry
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  systemHealth?.status === 'ok' ? 'bg-tertiary animate-pulse' : 'bg-amber-500'
+                }`}
+              />
+              Live Infrastructure Telemetry
             </h3>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant/20 flex items-center justify-between">
                 <div>
-                  <p className="font-semibold text-on-surface">PostgreSQL Cluster</p>
-                  <p className="text-[11px] text-on-surface-variant font-code">Pool: 20 connections</p>
+                  <p className="font-semibold text-on-surface">PostgreSQL</p>
+                  <p className="text-[11px] text-on-surface-variant font-code">
+                    Pool max: {systemHealth?.database.poolMax ?? '—'}
+                  </p>
                 </div>
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-tertiary-container/30 text-tertiary">
-                  ONLINE
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                    systemHealth?.database.connected
+                      ? 'bg-tertiary-container/30 text-tertiary'
+                      : 'bg-error-container text-on-error-container'
+                  }`}
+                >
+                  {systemHealth?.database.connected ? 'CONNECTED' : 'UNREACHABLE'}
                 </span>
               </div>
 
               <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant/20 flex items-center justify-between">
                 <div>
-                  <p className="font-semibold text-on-surface">HTTP 302 Redirection Edge</p>
-                  <p className="text-[11px] text-on-surface-variant font-code">&lt; 15ms latency</p>
+                  <p className="font-semibold text-on-surface">Cache &amp; Rate-Limit Store</p>
+                  <p className="text-[11px] text-on-surface-variant font-code">
+                    {systemHealth?.redis.connected
+                      ? 'Redis Active'
+                      : systemHealth?.redis.configured
+                      ? 'Redis Configured (Connecting)'
+                      : 'In-Memory Fallback'}
+                  </p>
                 </div>
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-tertiary-container/30 text-tertiary">
-                  OPTIMAL
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                    systemHealth?.redis.connected
+                      ? 'bg-tertiary-container/30 text-tertiary'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {systemHealth?.redis.connected ? 'REDIS' : 'MEMORY'}
                 </span>
               </div>
 
               <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant/20 flex items-center justify-between">
                 <div>
-                  <p className="font-semibold text-on-surface">Brute-Force Guard</p>
-                  <p className="text-[11px] text-on-surface-variant font-code">10-Attempt Lock Active</p>
+                  <p className="font-semibold text-on-surface">Process Runtime</p>
+                  <p className="text-[11px] text-on-surface-variant font-code">
+                    Uptime: {systemHealth ? `${systemHealth.uptimeSeconds}s` : '—'} &bull;{' '}
+                    {systemHealth ? `${systemHealth.memoryRssMb} MB` : '—'}
+                  </p>
                 </div>
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-tertiary-container/30 text-tertiary">
-                  SECURE
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-primary/10 text-primary uppercase">
+                  {systemHealth?.environment || 'unknown'}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Admin Platform Environment & Subsystems (Shifted from User Settings) */}
+          {/* Live Runtime Details */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-            {/* Environment Details */}
             <div className="bg-surface-container-lowest p-5 rounded-xl border border-outline-variant/30 shadow-sm flex flex-col gap-3">
               <div className="flex items-center gap-2">
                 <span className="material-symbols-outlined text-primary text-[18px]">dns</span>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-on-surface">
-                  Host &amp; Container Architecture
+                  Runtime &amp; API Configuration
                 </h3>
               </div>
               <div className="space-y-2 text-xs divide-y divide-outline-variant/10">
                 <div className="flex items-center justify-between py-1.5">
-                  <span className="text-on-surface-variant">Backend API Engine:</span>
-                  <span className="font-code font-semibold text-on-surface">https://zelnk.onrender.com</span>
+                  <span className="text-on-surface-variant">Configured API Base:</span>
+                  <span className="font-code font-semibold text-on-surface">
+                    {import.meta.env.VITE_API_BASE_URL || 'https://zelnk.onrender.com'}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between py-1.5">
-                  <span className="text-on-surface-variant">Primary Relational DB:</span>
-                  <span className="font-code font-semibold text-on-surface">PostgreSQL · port 5435</span>
-                </div>
-                <div className="flex items-center justify-between py-1.5">
-                  <span className="text-on-surface-variant">In-Memory Cache Layer:</span>
-                  <span className="font-code font-semibold text-on-surface">Redis · port 6385</span>
+                  <span className="text-on-surface-variant">Database Health:</span>
+                  <span className="font-code font-semibold text-on-surface">
+                    {systemHealth?.database.connected ? 'PostgreSQL Connected' : 'Checking / Offline'}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between py-1.5">
                   <span className="text-on-surface-variant">Authentication Topology:</span>
-                  <span className="font-code font-semibold text-on-surface">JWT (Access 15m / Refresh 7d)</span>
+                  <span className="font-code font-semibold text-on-surface">JWT Bearer + SHA-256 Rotation</span>
                 </div>
                 <div className="flex items-center justify-between py-1.5">
-                  <span className="text-on-surface-variant">Deployment Mode:</span>
-                  <span className="font-code font-semibold text-tertiary">Development Mode</span>
+                  <span className="text-on-surface-variant">Backend NODE_ENV:</span>
+                  <span className="font-code font-semibold text-primary capitalize">
+                    {systemHealth?.environment || 'unknown'}
+                  </span>
                 </div>
               </div>
             </div>
 
-            {/* Subsystem Health Status */}
             <div className="bg-surface-container-lowest p-5 rounded-xl border border-outline-variant/30 shadow-sm flex flex-col gap-3">
               <div className="flex items-center gap-2">
                 <span className="material-symbols-outlined text-tertiary text-[18px]">verified</span>
@@ -1043,16 +1076,40 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
               </div>
               <div className="grid grid-cols-2 gap-2.5 text-xs">
                 {[
-                  { label: 'PostgreSQL DB (5435)', detail: 'Operational', ok: true },
-                  { label: 'Redis Cache (6385)', detail: 'Operational', ok: true },
-                  { label: 'JWT Token Engine', detail: 'Operational', ok: true },
-                  { label: 'CORS Security Mesh', detail: 'Operational', ok: true },
+                  {
+                    label: 'PostgreSQL DB',
+                    detail: systemHealth?.database.connected ? 'Connected' : 'Degraded',
+                    ok: Boolean(systemHealth?.database.connected),
+                  },
+                  {
+                    label: 'Cache Layer',
+                    detail: systemHealth?.redis.connected ? 'Redis Online' : 'In-Memory',
+                    ok: Boolean(systemHealth?.status === 'ok'),
+                  },
+                  {
+                    label: 'Passcode Rate Guard',
+                    detail: '5 req / 60s per IP',
+                    ok: true,
+                  },
+                  {
+                    label: 'Health Timestamp',
+                    detail: systemHealth?.timestamp
+                      ? new Date(systemHealth.timestamp).toLocaleTimeString()
+                      : '—',
+                    ok: Boolean(systemHealth),
+                  },
                 ].map((s) => (
                   <div key={s.label} className="p-3 rounded-lg bg-surface-container-low border border-outline-variant/20 flex items-center gap-2.5">
-                    <span className="material-symbols-outlined text-tertiary text-[18px]">check_circle</span>
+                    <span
+                      className={`material-symbols-outlined text-[18px] ${
+                        s.ok ? 'text-tertiary' : 'text-amber-500'
+                      }`}
+                    >
+                      {s.ok ? 'check_circle' : 'info'}
+                    </span>
                     <div>
                       <p className="font-semibold text-on-surface text-[11px] leading-tight">{s.label}</p>
-                      <p className="text-[10px] font-code text-tertiary mt-0.5">{s.detail}</p>
+                      <p className="text-[10px] font-code text-on-surface-variant mt-0.5">{s.detail}</p>
                     </div>
                   </div>
                 ))}

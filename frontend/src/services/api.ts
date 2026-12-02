@@ -2,6 +2,7 @@ import axios from 'axios';
 import {
   UrlItem,
   CreateUrlPayload,
+  UpdateUrlPayload,
   BulkCreatePayload,
   BulkCreateResponse,
   PaginatedUrlsResponse,
@@ -12,6 +13,7 @@ import {
   SystemSettings,
   PublicTierLimits,
   AdminOverviewStats,
+  AdminSystemHealth,
   AdminUrlItem,
   AdminUserItem,
   SubscriptionPlanFeature,
@@ -145,8 +147,9 @@ export const authApi = {
   },
 
   logout: async (): Promise<void> => {
+    const refreshToken = localStorage.getItem('linkflow_refresh_token');
     try {
-      await apiClient.post('/auth/logout');
+      await apiClient.post('/auth/logout', refreshToken ? { refreshToken } : {});
     } catch {
       // Ignore network error on logout
     } finally {
@@ -155,6 +158,50 @@ export const authApi = {
       localStorage.removeItem('linkflow_user');
       window.dispatchEvent(new Event('auth_state_changed'));
     }
+  },
+
+  logoutAll: async (): Promise<void> => {
+    try {
+      await apiClient.post('/auth/logout-all');
+    } finally {
+      localStorage.removeItem('linkflow_access_token');
+      localStorage.removeItem('linkflow_refresh_token');
+      localStorage.removeItem('linkflow_user');
+      window.dispatchEvent(new Event('auth_state_changed'));
+    }
+  },
+
+  changePassword: async (
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.patch('/auth/change-password', {
+      currentPassword,
+      newPassword,
+    });
+    return res.data;
+  },
+
+  forgotPassword: async (email: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post('/auth/forgot-password', { email });
+    return res.data;
+  },
+
+  resetPassword: async (
+    token: string,
+    newPassword: string,
+  ): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post('/auth/reset-password', { token, newPassword });
+    return res.data;
+  },
+
+  deleteAccount: async (password: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.delete('/auth/account', { data: { password } });
+    localStorage.removeItem('linkflow_access_token');
+    localStorage.removeItem('linkflow_refresh_token');
+    localStorage.removeItem('linkflow_user');
+    window.dispatchEvent(new Event('auth_state_changed'));
+    return res.data;
   },
 
   getMe: async (): Promise<User> => {
@@ -223,6 +270,11 @@ export const urlApi = {
     return response.data;
   },
 
+  updateUrl: async (id: string, payload: UpdateUrlPayload): Promise<UrlItem> => {
+    const response = await apiClient.patch<UrlItem>(`/urls/${id}`, payload);
+    return response.data;
+  },
+
   deleteUrl: async (id: string): Promise<{ success: boolean; message: string }> => {
     const response = await apiClient.delete<{ success: boolean; message: string }>(`/urls/${id}`);
     return response.data;
@@ -266,6 +318,11 @@ export const adminApi = {
 
   getOverview: async (): Promise<AdminOverviewStats> => {
     const res = await apiClient.get<AdminOverviewStats>('/admin/overview');
+    return res.data;
+  },
+
+  getSystemHealth: async (): Promise<AdminSystemHealth> => {
+    const res = await apiClient.get<AdminSystemHealth>('/admin/system-health');
     return res.data;
   },
 

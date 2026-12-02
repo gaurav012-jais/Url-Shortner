@@ -7,6 +7,7 @@ interface LinksListViewProps {
   searchQuery: string;
   onNavigateToCreate: () => void;
   onToggleActive: (id: string) => void;
+  onEditUrl?: (url: UrlItem) => void;
   onDeleteUrl: (id: string) => void;
   onOpenQr: (url: UrlItem) => void;
   onOpenAnalytics?: (url: UrlItem) => void;
@@ -20,6 +21,7 @@ export const LinksListView: React.FC<LinksListViewProps> = ({
   searchQuery,
   onNavigateToCreate,
   onToggleActive,
+  onEditUrl,
   onDeleteUrl,
   onOpenQr,
   onOpenAnalytics,
@@ -263,19 +265,9 @@ export const LinksListView: React.FC<LinksListViewProps> = ({
                           Expired
                         </span>
                       ) : !item.is_active ? (
-                        (item.failed_password_attempts || 0) >= 10 ? (
-                          <span
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-error-container text-on-error-container text-[10px] font-semibold"
-                            title="Locked after 10 failed password attempts"
-                          >
-                            <span className="material-symbols-outlined text-[12px]">lock_clock</span>
-                            Locked (10 tries)
-                          </span>
-                        ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-surface-container-high text-on-surface-variant text-[10px] font-medium">
                             Disabled
                           </span>
-                        )
                       ) : (
                         <div className="flex flex-col items-end gap-0.5">
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-tertiary-fixed/30 text-on-tertiary-fixed text-[10px] font-semibold">
@@ -358,6 +350,15 @@ export const LinksListView: React.FC<LinksListViewProps> = ({
                       >
                         <span className="material-symbols-outlined text-[16px]">query_stats</span>
                       </button>
+                      {onEditUrl && (
+                        <button
+                          onClick={() => onEditUrl(item)}
+                          className="p-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-primary transition"
+                          title="Edit Link"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">edit</span>
+                        </button>
+                      )}
                       <button
                         onClick={() => onToggleActive(item.id)}
                         className={`p-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container transition ${
@@ -499,19 +500,9 @@ export const LinksListView: React.FC<LinksListViewProps> = ({
                               Expired
                             </span>
                           ) : !item.is_active ? (
-                            (item.failed_password_attempts || 0) >= 10 ? (
-                              <span
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-error-container text-on-error-container text-[11px] font-semibold"
-                                title="Locked after 10 failed password attempts"
-                              >
-                                <span className="material-symbols-outlined text-[12px]">lock_clock</span>
-                                Locked (10 tries)
-                              </span>
-                            ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant text-[11px] font-medium">
                                 Disabled
                               </span>
-                            )
                           ) : (
                             <div className="flex flex-col gap-0.5">
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary-container/15 text-tertiary text-[11px] font-semibold w-fit">
@@ -564,6 +555,16 @@ export const LinksListView: React.FC<LinksListViewProps> = ({
                             >
                               <span className="material-symbols-outlined text-[16px]">qr_code_2</span>
                             </button>
+
+                            {onEditUrl && (
+                              <button
+                                onClick={() => onEditUrl(item)}
+                                className="p-1.5 rounded-md hover:bg-surface-container text-on-surface-variant hover:text-primary transition"
+                                title="Edit Route"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">edit</span>
+                              </button>
+                            )}
 
                             <button
                               onClick={() => onToggleActive(item.id)}

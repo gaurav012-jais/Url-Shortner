@@ -6,6 +6,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Logger,
+  Optional,
   OnModuleInit,
   OnModuleDestroy,
 } from '@nestjs/common';
@@ -18,11 +19,14 @@ import * as bcrypt from 'bcrypt';
 import { Url } from './entities/url.entity';
 import { User } from '../users/entities/user.entity';
 import { CreateUrlDto } from './dto/create-url.dto';
+import { UpdateUrlDto } from './dto/update-url.dto';
 import { BulkCreateUrlDto } from './dto/bulk-create-url.dto';
 import { UrlResponseDto } from './dto/url-response.dto';
 import { fetchUrlMetadata, isBlockedHostname } from './utils/metadata-fetcher.util';
+import { UrlSafetyService } from './utils/url-safety.service';
 import { verifySignedGuestId } from '../auth/utils/guest-session.util';
 import { isPaidPlanActive, getEffectivePlan } from '../users/utils/plan.util';
+import { RedisService } from '../redis/redis.service';
 
 // 62 alphanumeric characters (Base62)
 const BASE62_ALPHABET =
@@ -72,23 +76,14 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     @InjectRepository(User)
     private readonly usersRepo: Repository<User>,
     private readonly configService: ConfigService,
+    @Optional() private readonly urlSafetyService?: UrlSafetyService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     this.baseUrl =
       this.configService.get<string>('BASE_URL') || 'http://localhost:5000';
   }
 
   async onModuleInit() {
-    // Ensure failed_password_attempts and guest_id columns exist in the database
-    try {
-      await this.urlsRepository.query(`
-        ALTER TABLE "urls" ADD COLUMN IF NOT EXISTS "failed_password_attempts" integer NOT NULL DEFAULT 0;
-        ALTER TABLE "urls" ADD COLUMN IF NOT EXISTS "guest_id" character varying(64);
-        CREATE INDEX IF NOT EXISTS "idx_urls_guest_id" ON "urls" ("guest_id");
-      `);
-    } catch {
-      // Ignore if table doesn't exist yet or column already created
-    }
-
     // Run cleanup on server startup after a small delay
     setTimeout(() => this.cleanupOldGuestLinks(), 5000);
 
@@ -160,42 +155,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    // Prevent self-referential redirect loops & internal/private/metadata destination URLs
-    try {
-      const parsedOriginal = new URL(original_url);
-      const originalHost = parsedOriginal.host.toLowerCase();
-      const originalHostname = parsedOriginal.hostname.toLowerCase();
-      let baseHost = 'localhost:5000';
-      try {
-        baseHost = new URL(this.baseUrl).host.toLowerCase();
-      } catch {}
-
-      const blockedSelfHosts = [
-        baseHost,
-        'localhost:5000',
-        'localhost:3000',
-        'localhost:5173',
-        '127.0.0.1:5000',
-        '127.0.0.1:3000',
-        '127.0.0.1:5173',
-        'zelnk.onrender.com',
-        'zelnk-backend.onrender.com',
-      ];
-
-      if (blockedSelfHosts.includes(originalHost)) {
-        throw new BadRequestException(
-          'Cannot shorten URLs that point back to this URL shortener (redirect loop protection).',
-        );
-      }
-
-      if (isBlockedHostname(originalHostname)) {
-        throw new BadRequestException(
-          'Cannot shorten URLs pointing to private, loopback, or internal network addresses.',
-        );
-      }
-    } catch (err: any) {
-      if (err instanceof BadRequestException) throw err;
-    }
+    await this.assertValidDestination(original_url);
 
     if (userId && expires_at) {
       const parsedExpiry = new Date(expires_at);
@@ -311,21 +271,9 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       shortCode = generatedCode;
     }
 
-    // Auto-fetch metadata (Title & Favicon) if title is not provided and enabled
+    // Non-blocking background metadata fetch so POST /api/urls never stalls on slow external sites
     let finalTitle = title ? title.trim() : null;
-    let finalFavicon: string | null = null;
-
-    if (fetch_metadata !== false) {
-      try {
-        const metadata = await fetchUrlMetadata(original_url);
-        if (!finalTitle && metadata.title) {
-          finalTitle = metadata.title;
-        }
-        finalFavicon = metadata.favicon;
-      } catch {
-        // Continue without blocking
-      }
-    }
+    const finalFavicon: string | null = null;
 
     // Expiration Logic:
     // Guest users (no userId): controlled by system settings (default: 15 minutes)
@@ -364,6 +312,9 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
 
     try {
       const savedUrl = await this.urlsRepository.save(url);
+      if (fetch_metadata !== false) {
+        this.populateMetadataAsync(savedUrl.id, original_url, !finalTitle).catch(() => {});
+      }
       return this.toResponseDto(savedUrl, true);
     } catch (err: any) {
       if (err?.code === '23505') {
@@ -372,6 +323,24 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
         );
       }
       throw err;
+    }
+  }
+
+  private async populateMetadataAsync(
+    urlId: string,
+    targetUrl: string,
+    updateTitle: boolean,
+  ): Promise<void> {
+    try {
+      const metadata = await fetchUrlMetadata(targetUrl);
+      const patch: Partial<Url> = {};
+      if (updateTitle && metadata.title) patch.title = metadata.title;
+      if (metadata.favicon) patch.favicon = metadata.favicon;
+      if (Object.keys(patch).length > 0) {
+        await this.urlsRepository.update({ id: urlId }, patch);
+      }
+    } catch {
+      // Non-fatal background metadata scrape failure
     }
   }
 
@@ -437,10 +406,49 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async findByCode(shortCode: string, increment = true): Promise<Url> {
-    const url = await this.urlsRepository.findOne({
-      where: { short_code: shortCode },
-      relations: ['user'],
-    });
+    const cacheKey = `url:code:${shortCode}`;
+    let url: Url | null = null;
+
+    if (!increment && this.redisService) {
+      const cached = await this.redisService.getJson<Url>(cacheKey);
+      if (cached) {
+        url = {
+          ...cached,
+          expires_at: cached.expires_at ? new Date(cached.expires_at) : null,
+          user: cached.user
+            ? ({
+                ...cached.user,
+                plan_expires_at: cached.user.plan_expires_at
+                  ? new Date(cached.user.plan_expires_at)
+                  : null,
+              } as User)
+            : null,
+        } as Url;
+      }
+    }
+
+    if (!url) {
+      url = await this.urlsRepository.findOne({
+        where: { short_code: shortCode },
+        relations: ['user'],
+      });
+
+      // Cache unlimited, non-password/password metadata for 60s when read-only redirect lookup
+      if (url && !increment && this.redisService && url.max_clicks === null) {
+        const safeCached = {
+          ...url,
+          user: url.user
+            ? {
+                id: url.user.id,
+                role: url.user.role,
+                plan: url.user.plan,
+                plan_expires_at: url.user.plan_expires_at,
+              }
+            : null,
+        };
+        await this.redisService.setJson(cacheKey, safeCached, 60);
+      }
+    }
 
     if (!url) {
       throw new NotFoundException(
@@ -449,11 +457,6 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!url.is_active) {
-      if ((url.failed_password_attempts || 0) >= 10) {
-        throw new GoneException(
-          'This short URL has been permanently locked because 10 failed passcode attempts were exceeded.',
-        );
-      }
       throw new GoneException('This short URL has been disabled by the owner.');
     }
 
@@ -593,6 +596,115 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     return this.toResponseDto(url, false);
   }
 
+  private async assertValidDestination(originalUrl: string): Promise<void> {
+    try {
+      const parsedOriginal = new URL(originalUrl);
+      const originalHost = parsedOriginal.host.toLowerCase();
+      const originalHostname = parsedOriginal.hostname.toLowerCase();
+      let baseHost = 'localhost:5000';
+      try {
+        baseHost = new URL(this.baseUrl).host.toLowerCase();
+      } catch {}
+
+      const blockedSelfHosts = [
+        baseHost,
+        'localhost:5000',
+        'localhost:3000',
+        'localhost:5173',
+        '127.0.0.1:5000',
+        '127.0.0.1:3000',
+        '127.0.0.1:5173',
+        'zelnk.onrender.com',
+        'zelnk-backend.onrender.com',
+      ];
+
+      if (blockedSelfHosts.includes(originalHost)) {
+        throw new BadRequestException(
+          'Cannot shorten URLs that point back to this URL shortener (redirect loop protection).',
+        );
+      }
+
+      if (isBlockedHostname(originalHostname)) {
+        throw new BadRequestException(
+          'Cannot shorten URLs pointing to private, loopback, or internal network addresses.',
+        );
+      }
+    } catch (err: any) {
+      if (err instanceof BadRequestException) throw err;
+    }
+
+    if (this.urlSafetyService) {
+      await this.urlSafetyService.assertSafeDestination(originalUrl);
+    }
+  }
+
+  async update(
+    id: string,
+    updateDto: UpdateUrlDto,
+    userId?: string,
+    userRole?: string,
+    guestId?: string,
+  ): Promise<UrlResponseDto> {
+    const verifiedGuestId = verifySignedGuestId(guestId, this.configService);
+    const url = await this.urlsRepository.findOne({ where: { id } });
+    if (!url) {
+      throw new NotFoundException(`URL with ID "${id}" not found.`);
+    }
+
+    if (userRole !== 'admin') {
+      const isOwner = url.user_id
+        ? url.user_id === userId
+        : Boolean(url.guest_id && verifiedGuestId && url.guest_id === verifiedGuestId);
+      if (!isOwner) {
+        throw new ForbiddenException('You do not have permission to edit this URL.');
+      }
+    }
+
+    if (updateDto.original_url !== undefined) {
+      await this.assertValidDestination(updateDto.original_url);
+      url.original_url = updateDto.original_url;
+    }
+
+    if (updateDto.title !== undefined) {
+      url.title = updateDto.title ? updateDto.title.trim() : null;
+    }
+
+    if (updateDto.tags !== undefined) {
+      url.tags = updateDto.tags.length > 0 ? updateDto.tags : null;
+    }
+
+    if (updateDto.expires_at !== undefined) {
+      if (updateDto.expires_at === null) {
+        if (!url.user_id && userRole !== 'admin') {
+          throw new ForbiddenException('Guest links cannot be made permanent without signing in.');
+        }
+        url.expires_at = null;
+      } else {
+        const parsed = new Date(updateDto.expires_at);
+        if (Number.isNaN(parsed.getTime()) || parsed <= new Date()) {
+          throw new BadRequestException('Expiration date must be a valid future timestamp.');
+        }
+        url.expires_at = parsed;
+      }
+    }
+
+    if (updateDto.max_clicks !== undefined) {
+      url.max_clicks = updateDto.max_clicks;
+    }
+
+    if (updateDto.remove_password) {
+      url.password_hash = null;
+      url.failed_password_attempts = 0;
+    } else if (updateDto.password && updateDto.password.trim().length > 0) {
+      url.password_hash = await bcrypt.hash(updateDto.password.trim(), 10);
+      url.failed_password_attempts = 0;
+    }
+
+    const saved = await this.urlsRepository.save(url);
+    await this.redisService?.del(`url:code:${url.short_code}`);
+    return this.toResponseDto(saved, false);
+  }
+
   async toggleActive(
     id: string,
     userId?: string,
@@ -619,6 +731,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       url.failed_password_attempts = 0;
     }
     const updated = await this.urlsRepository.save(url);
+    await this.redisService?.del(`url:code:${url.short_code}`);
     return this.toResponseDto(updated, false);
   }
 
@@ -682,6 +795,7 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     if (result.affected === 0) {
       throw new NotFoundException(`URL with ID "${id}" not found.`);
     }
+    await this.redisService?.del(`url:code:${url.short_code}`);
     return { success: true, message: 'URL deleted successfully.' };
   }
 

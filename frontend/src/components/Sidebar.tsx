@@ -9,6 +9,7 @@ interface SidebarProps {
   onCloseMobile?: () => void;
   isAdmin?: boolean;
   workspaceName?: string;
+  apiOnline?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -18,6 +19,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   isAdmin = false,
   workspaceName = 'personal-prod',
+  apiOnline = true,
 }) => {
   const baseNavItems = [
     { id: 'overview', label: 'Overview', icon: 'space_dashboard' },
@@ -115,16 +117,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="p-3.5 border-t border-outline-variant/20 flex flex-col gap-1.5 bg-surface-container-lowest">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-tertiary shrink-0 animate-pulse"></span>
-            <span className="text-tertiary font-semibold text-[11px] truncate">PostgreSQL Active</span>
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                apiOnline ? 'bg-tertiary animate-pulse' : 'bg-amber-500'
+              }`}
+            ></span>
+            <span
+              className={`font-semibold text-[11px] truncate ${
+                apiOnline ? 'text-tertiary' : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {apiOnline ? 'API Connected' : 'Reconnecting...'}
+            </span>
           </div>
           <span className="font-code text-[10px] text-outline px-1.5 py-0.5 rounded bg-surface-container-low border border-outline-variant/30 shrink-0">
-            v2.4
+            v3.4
           </span>
         </div>
         <div className="flex items-center justify-between text-[10px] text-on-surface-variant font-code">
-          <span className="truncate">HTTP 302 Mesh</span>
-          <span className="text-outline shrink-0">&lt;20ms</span>
+          <span className="truncate">HTTP 302 Engine</span>
+          <span className="text-outline shrink-0">ZeLnk</span>
         </div>
       </div>
     </aside>

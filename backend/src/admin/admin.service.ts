@@ -3,17 +3,19 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  Optional,
   OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { Repository, Like, IsNull, MoreThanOrEqual } from 'typeorm';
+import { Repository, IsNull, MoreThanOrEqual } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { SystemSetting } from './entities/system-setting.entity';
 import { Url } from '../urls/entities/url.entity';
 import { User, UserRole, SubscriptionPlan } from '../users/entities/user.entity';
 import { Click } from '../analytics/entities/click.entity';
 import { UpdateSettingsDto } from './dto/update-settings.dto';
+import { RedisService } from '../redis/redis.service';
 
 @Injectable()
 export class AdminService implements OnModuleInit {
@@ -32,39 +34,10 @@ export class AdminService implements OnModuleInit {
     @InjectRepository(Click)
     private readonly clicksRepo: Repository<Click>,
     private readonly configService: ConfigService,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
 
   async onModuleInit() {
-    try {
-      // Ensure settings table exists and has default row
-      await this.settingsRepo.query(`
-        CREATE TABLE IF NOT EXISTS "system_settings" (
-          "id" uuid NOT NULL DEFAULT gen_random_uuid(),
-          "free_tier_max_clicks" integer NOT NULL DEFAULT 100,
-          "allow_guest_passwords" boolean NOT NULL DEFAULT false,
-          "free_user_max_password_links" integer NOT NULL DEFAULT 5,
-          "guest_expiration_minutes" integer NOT NULL DEFAULT 15,
-          "allow_custom_alias_free" boolean NOT NULL DEFAULT true,
-          "maintenance_mode" boolean NOT NULL DEFAULT false,
-          "updated_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
-          CONSTRAINT "PK_system_settings_id" PRIMARY KEY ("id")
-        );
-      `);
-    } catch {
-      // Ignore if table already exists
-    }
-
-    try {
-      // Ensure subscription and profile columns exist on users table
-      await this.usersRepo.query(`
-        ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "plan" character varying(50) NOT NULL DEFAULT 'free';
-        ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "plan_expires_at" TIMESTAMP WITH TIME ZONE;
-        ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "profile_picture_url" character varying(500);
-      `);
-    } catch {
-      // Ignore if columns exist
-    }
-
     await this.loadOrInitSettings();
 
     // Provision or sync Master Admin strictly from .env credentials
@@ -92,11 +65,15 @@ export class AdminService implements OnModuleInit {
           adminCandidate.plan = SubscriptionPlan.ENTERPRISE;
           changed = true;
         }
-        // Sync password if changed in .env so admin can always log in with .env credentials
-        const isPasswordMatch = await bcrypt.compare(adminPassword, adminCandidate.password_hash);
-        if (!isPasswordMatch) {
-          adminCandidate.password_hash = await bcrypt.hash(adminPassword, 10);
-          changed = true;
+        // Only overwrite admin password from .env if explicitly opted in via ADMIN_SYNC_PASSWORD=true
+        const shouldSyncPassword =
+          this.configService.get<string>('ADMIN_SYNC_PASSWORD') === 'true';
+        if (shouldSyncPassword) {
+          const isPasswordMatch = await bcrypt.compare(adminPassword, adminCandidate.password_hash);
+          if (!isPasswordMatch) {
+            adminCandidate.password_hash = await bcrypt.hash(adminPassword, 10);
+            changed = true;
+          }
         }
         if (changed) {
           await this.usersRepo.save(adminCandidate);
@@ -194,6 +171,36 @@ export class AdminService implements OnModuleInit {
     };
   }
 
+  async getSystemHealth() {
+    const dbConnected = this.urlsRepo.manager.connection.isInitialized;
+    let dbPing = false;
+    try {
+      if (dbConnected) {
+        await this.urlsRepo.query('SELECT 1');
+        dbPing = true;
+      }
+    } catch {
+      dbPing = false;
+    }
+
+    const mem = process.memoryUsage();
+    return {
+      status: dbConnected && dbPing ? 'ok' : 'degraded',
+      environment: this.configService.get<string>('NODE_ENV', 'development'),
+      uptimeSeconds: Math.floor(process.uptime()),
+      memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
+      database: {
+        connected: dbConnected && dbPing,
+        poolMax: parseInt(this.configService.get<string>('DB_POOL_MAX', '20'), 10),
+      },
+      redis: {
+        configured: this.redisService?.isConfigured() ?? false,
+        connected: this.redisService?.isConnected() ?? false,
+      },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
   async getOverviewStats(): Promise<{
     totalUrls: number;
     totalClicks: number;
@@ -266,9 +273,10 @@ export class AdminService implements OnModuleInit {
       .take(limit);
 
     if (search && search.trim()) {
-      const q = `%${search.trim().toLowerCase()}%`;
+      const escaped = search.trim().toLowerCase().replace(/[\\%_]/g, '\\$&');
+      const q = `%${escaped}%`;
       query.andWhere(
-        '(LOWER(url.short_code) LIKE :q OR LOWER(url.title) LIKE :q OR LOWER(url.original_url) LIKE :q)',
+        `(LOWER(url.short_code) LIKE :q ESCAPE '\\' OR LOWER(url.title) LIKE :q ESCAPE '\\' OR LOWER(url.original_url) LIKE :q ESCAPE '\\')`,
         { q },
       );
     }
@@ -327,6 +335,7 @@ export class AdminService implements OnModuleInit {
       url.failed_password_attempts = 0;
     }
     await this.urlsRepo.save(url);
+    await this.redisService?.del(`url:code:${url.short_code}`);
     return { success: true, is_active: url.is_active };
   }
 
@@ -339,14 +348,19 @@ export class AdminService implements OnModuleInit {
     url.failed_password_attempts = 0;
     url.is_active = true;
     await this.urlsRepo.save(url);
+    await this.redisService?.del(`url:code:${url.short_code}`);
     this.logger.log(`Admin unlocked URL /${url.short_code}`);
     return { success: true, message: `Route /${url.short_code} successfully unlocked.` };
   }
 
   async deleteUrl(id: string): Promise<{ success: boolean; message: string }> {
+    const existing = await this.urlsRepo.findOne({ where: { id } });
     const result = await this.urlsRepo.delete(id);
     if (result.affected === 0) {
       throw new NotFoundException(`URL with ID "${id}" not found.`);
+    }
+    if (existing) {
+      await this.redisService?.del(`url:code:${existing.short_code}`);
     }
     return { success: true, message: 'URL permanently purged by Administrator.' };
   }
@@ -369,8 +383,12 @@ export class AdminService implements OnModuleInit {
       .take(limit);
 
     if (search && search.trim()) {
-      const q = `%${search.trim().toLowerCase()}%`;
-      query.where('(LOWER(user.email) LIKE :q OR LOWER(user.name) LIKE :q)', { q });
+      const escaped = search.trim().toLowerCase().replace(/[\\%_]/g, '\\$&');
+      const q = `%${escaped}%`;
+      query.where(
+        `(LOWER(user.email) LIKE :q ESCAPE '\\' OR LOWER(user.name) LIKE :q ESCAPE '\\')`,
+        { q },
+      );
     }
 
     const [users, total] = await query.getManyAndCount();
@@ -404,6 +422,7 @@ export class AdminService implements OnModuleInit {
       user.plan_expires_at = null;
     }
     await this.usersRepo.save(user);
+    await this.redisService?.del(`user:auth:${userId}`);
     this.logger.log(`User ${user.email} plan updated to ${user.plan}`);
     return { success: true, plan: user.plan };
   }
@@ -422,6 +441,7 @@ export class AdminService implements OnModuleInit {
 
     user.role = role === 'admin' ? UserRole.ADMIN : UserRole.USER;
     await this.usersRepo.save(user);
+    await this.redisService?.del(`user:auth:${userId}`);
     this.logger.log(`User ${user.email} role updated to ${user.role}`);
     return { success: true, role: user.role };
   }
@@ -440,6 +460,7 @@ export class AdminService implements OnModuleInit {
 
     user.is_active = isActive;
     await this.usersRepo.save(user);
+    await this.redisService?.del(`user:auth:${userId}`);
     if (!isActive) {
       await this.usersRepo
         .query(`UPDATE "refresh_tokens" SET "is_revoked" = true WHERE "user_id" = $1`, [userId])

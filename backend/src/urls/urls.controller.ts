@@ -11,10 +11,12 @@ import {
   HttpCode,
   HttpStatus,
   UseGuards,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { UrlsService } from './urls.service';
 import { CreateUrlDto } from './dto/create-url.dto';
+import { UpdateUrlDto } from './dto/update-url.dto';
 import { BulkCreateUrlDto } from './dto/bulk-create-url.dto';
 import { UrlResponseDto } from './dto/url-response.dto';
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
@@ -79,16 +81,26 @@ export class UrlsController {
 
   @Get(':id')
   async findOne(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @CurrentUser() user: User | null,
     @Headers('x-guest-id') guestId?: string,
   ): Promise<UrlResponseDto> {
     return this.urlsService.findOne(id, user?.id, user?.role, guestId);
   }
 
+  @Patch(':id')
+  async update(
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+    @Body() updateUrlDto: UpdateUrlDto,
+    @CurrentUser() user: User | null,
+    @Headers('x-guest-id') guestId?: string,
+  ): Promise<UrlResponseDto> {
+    return this.urlsService.update(id, updateUrlDto, user?.id, user?.role, guestId);
+  }
+
   @Patch(':id/toggle')
   async toggleActive(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @CurrentUser() user: User | null,
     @Headers('x-guest-id') guestId?: string,
   ): Promise<UrlResponseDto> {
@@ -97,7 +109,7 @@ export class UrlsController {
 
   @Delete(':id')
   async remove(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @CurrentUser() user: User | null,
     @Headers('x-guest-id') guestId?: string,
   ): Promise<{ success: boolean; message: string }> {

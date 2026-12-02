@@ -10,6 +10,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { AdminService } from './admin.service';
 import { AdminGuard } from '../auth/guards/admin.guard';
@@ -34,6 +35,12 @@ export class AdminController {
   @UseGuards(AdminGuard)
   async getOverview() {
     return this.adminService.getOverviewStats();
+  }
+
+  @Get('system-health')
+  @UseGuards(AdminGuard)
+  async getSystemHealth() {
+    return this.adminService.getSystemHealth();
   }
 
   @Get('settings')
@@ -63,20 +70,20 @@ export class AdminController {
 
   @Patch('urls/:id/toggle')
   @UseGuards(AdminGuard)
-  async toggleUrl(@Param('id') id: string) {
+  async toggleUrl(@Param('id', new ParseUUIDPipe({ version: '4' })) id: string) {
     return this.adminService.toggleUrl(id);
   }
 
   @Post('urls/:id/unlock')
   @UseGuards(AdminGuard)
   @HttpCode(HttpStatus.OK)
-  async unlockUrl(@Param('id') id: string) {
+  async unlockUrl(@Param('id', new ParseUUIDPipe({ version: '4' })) id: string) {
     return this.adminService.unlockUrl(id);
   }
 
   @Delete('urls/:id')
   @UseGuards(AdminGuard)
-  async deleteUrl(@Param('id') id: string) {
+  async deleteUrl(@Param('id', new ParseUUIDPipe({ version: '4' })) id: string) {
     return this.adminService.deleteUrl(id);
   }
 
@@ -95,7 +102,7 @@ export class AdminController {
   @Patch('users/:id/role')
   @UseGuards(AdminGuard)
   async updateUserRole(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() dto: UpdateUserRoleDto,
     @CurrentUser('id') adminId: string,
   ) {
@@ -105,7 +112,7 @@ export class AdminController {
   @Patch('users/:id/plan')
   @UseGuards(AdminGuard)
   async updateUserPlan(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() dto: UpdateUserPlanDto,
   ) {
     return this.adminService.updateUserPlan(id, dto.plan);
@@ -114,7 +121,7 @@ export class AdminController {
   @Patch('users/:id/status')
   @UseGuards(AdminGuard)
   async updateUserStatus(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @Body() dto: UpdateUserStatusDto,
     @CurrentUser('id') adminId: string,
   ) {

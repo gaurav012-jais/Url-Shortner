@@ -1,10 +1,11 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Optional, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
+import { RedisService } from '../../redis/redis.service';
 
 export interface JwtPayload {
   sub: string;
@@ -18,6 +19,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     private readonly configService: ConfigService,
     @InjectRepository(User)
     private readonly usersRepository: Repository<User>,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     const accessSecret = configService.get<string>('JWT_ACCESS_SECRET');
     if (!accessSecret) {
@@ -31,7 +33,16 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     });
   }
 
-  async validate(payload: JwtPayload): Promise<User> {
+  async validate(payload: JwtPayload): Promise<Partial<User>> {
+    const cacheKey = `user:auth:${payload.sub}`;
+    const cached = await this.redisService?.getJson<Partial<User>>(cacheKey);
+    if (cached) {
+      if (!cached.is_active) {
+        throw new UnauthorizedException('User session is invalid or user is deactivated.');
+      }
+      return cached;
+    }
+
     const user = await this.usersRepository.findOne({
       where: { id: payload.sub },
     });
@@ -40,7 +51,9 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       throw new UnauthorizedException('User session is invalid or user is deactivated.');
     }
 
-    return user;
+    const { password_hash: _pw, ...safeUser } = user;
+    await this.redisService?.setJson(cacheKey, safeUser, 60);
+    return safeUser;
   }
 }
 

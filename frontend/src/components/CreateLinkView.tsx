@@ -709,18 +709,21 @@ export const CreateLinkView: React.FC<CreateLinkViewProps> = ({
                 </label>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  {/* Domain Input */}
-                  <div className="sm:col-span-5 relative flex items-center bg-surface-container-low border border-outline-variant/30 focus-within:border-primary focus-within:ring-1 focus-within:ring-primary rounded-lg px-2.5 py-1 transition-all">
+                  {/* Domain Input (Locked to active platform domain until custom DNS routing is enabled) */}
+                  <div
+                    className="sm:col-span-5 relative flex items-center bg-surface-container-low/70 border border-outline-variant/30 rounded-lg px-2.5 py-1 opacity-85"
+                    title="Custom branded domain DNS routing is coming soon"
+                  >
                     <span className="material-symbols-outlined text-[16px] text-on-surface-variant mr-1.5">
                       language
                     </span>
                     <input
                       type="text"
-                      value={customDomain}
-                      onChange={(e) => handleDomainChange(e.target.value)}
-                      placeholder={deployPreset}
-                      className="w-full bg-transparent px-1 py-1.5 font-code text-xs text-on-surface font-semibold outline-none"
-                      title="Custom domain"
+                      value={deployPreset}
+                      readOnly
+                      disabled
+                      className="w-full bg-transparent px-1 py-1.5 font-code text-xs text-on-surface-variant font-semibold outline-none cursor-not-allowed"
+                      title="Custom domains coming soon"
                     />
                   </div>
 
